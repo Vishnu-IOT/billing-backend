@@ -22,6 +22,14 @@ const HoldBill = sequelize.define(
         key: 'id',
       },
     },
+    companyId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: {
+        model: 'companies',
+        key: 'id',
+      },
+    },
     customerName: {
       type: DataTypes.STRING,
       defaultValue: 'Walk-in Customer',

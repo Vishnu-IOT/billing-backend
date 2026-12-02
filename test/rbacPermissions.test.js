@@ -51,6 +51,26 @@ test('fixed roles have only their intended permission sets', () => {
 
 test('API access mappings distinguish catalog, stock-batch, and POS permissions', () => {
   assert.deepEqual(
+    accessForRequest(requestFor('GET', '/api/qz/signing-config')),
+    {
+      anyOf: [
+        'products.catalog.view',
+        'pos.billing.access',
+        'quick-sales.aliases.map',
+      ],
+    }
+  );
+  assert.deepEqual(
+    accessForRequest(requestFor('POST', '/api/qz/sign')),
+    {
+      anyOf: [
+        'products.catalog.view',
+        'pos.billing.access',
+        'quick-sales.aliases.map',
+      ],
+    }
+  );
+  assert.deepEqual(
     accessForRequest(requestFor('GET', '/api/products/get-Products')),
     {
       anyOf: [
@@ -78,6 +98,10 @@ test('API access mappings distinguish catalog, stock-batch, and POS permissions'
   );
   assert.deepEqual(
     accessForRequest(requestFor('GET', '/api/customers/get-Cusotmer')),
+    { anyOf: ['customers.directory.view', 'pos.billing.access'] }
+  );
+  assert.deepEqual(
+    accessForRequest(requestFor('GET', '/api/customers/search-by-phone?prefix=9')),
     { anyOf: ['customers.directory.view', 'pos.billing.access'] }
   );
   assert.deepEqual(
@@ -133,6 +157,38 @@ test('Quick Sale mapping permission can read the product catalog without POS acc
   let continued = false;
   authorizeApiRequest(req, { status: () => ({ json: () => {} }) }, () => {
     continued = true;
+  });
+
+  test('QZ signing endpoints require barcode catalog or POS access', () => {
+    for (const [method, path] of [
+      ['GET', '/api/qz/signing-config'],
+      ['POST', '/api/qz/sign'],
+    ]) {
+      let continued = false;
+      authorizeApiRequest({
+        ...requestFor(method, path),
+        permissions: new Set(['pos.billing.access']),
+        isSystemAdministrator: false,
+      }, { status: () => ({ json: () => {} }) }, () => {
+        continued = true;
+      });
+      assert.equal(continued, true, `${method} ${path} should permit POS users`);
+
+      let deniedStatus;
+      authorizeApiRequest({
+        ...requestFor(method, path),
+        permissions: new Set(['purchases.invoices.view']),
+        isSystemAdministrator: false,
+      }, {
+        status(status) {
+          deniedStatus = status;
+          return { json: () => {} };
+        },
+      }, () => {
+        throw new Error(`${method} ${path} must require barcode or POS permission`);
+      });
+      assert.equal(deniedStatus, 403);
+    }
   });
   assert.equal(continued, true);
 });

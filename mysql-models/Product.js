@@ -25,6 +25,11 @@ const Product = sequelize.define(
       allowNull: true,
     },
 
+    barcodeUniqueValue: {
+      type: DataTypes.STRING(255),
+      allowNull: true,
+    },
+
     MRP: {
       type: DataTypes.FLOAT,
       allowNull: false,

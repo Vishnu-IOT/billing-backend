@@ -3,6 +3,7 @@ const Product = require('./Product');
 const Party = require('./Party');
 const Sale = require('./SalesBill');
 const SalesItem = require('./Sales-Items');
+const SalesReturn = require('./SalesReturn');
 const QuickSaleAlias = require('./QuickSaleAlias');
 const QuickSaleSaleItem = require('./QuickSaleSaleItem');
 const QuickSaleReturn = require('./QuickSaleReturn');
@@ -120,6 +121,9 @@ Sale.hasMany(SalesItem, {
   foreignKey: 'saleId',
   onDelete: 'CASCADE',
 });
+Sale.hasMany(SalesReturn, { foreignKey: 'saleId', as: 'SalesReturns' });
+SalesReturn.belongsTo(Sale, { foreignKey: 'saleId' });
+SalesReturn.belongsTo(SalesItem, { foreignKey: 'saleItemId', as: 'saleItem' });
 
 Sale.hasMany(QuickSaleSaleItem, {
   foreignKey: 'saleId',
@@ -138,6 +142,10 @@ QuickSaleSaleItem.belongsTo(QuickSaleAlias, {
 QuickSaleAlias.belongsTo(Product, {
   foreignKey: 'linkedProductId',
   as: 'linkedProduct',
+});
+QuickSaleAlias.belongsTo(ProductBatch, {
+  foreignKey: 'linkedProductBatchId',
+  as: 'linkedBatch',
 });
 Product.hasMany(QuickSaleAlias, {
   foreignKey: 'linkedProductId',
@@ -298,6 +306,10 @@ PromotionalOffer.belongsTo(Product, {
   foreignKey: 'giftProductId',
   as: 'giftProduct',
 });
+PromotionalOffer.belongsTo(ProductBatch, {
+  foreignKey: 'batchId',
+  as: 'batch',
+});
 
 Category.hasMany(PromotionalOffer, {
   foreignKey: 'categoryId',
@@ -323,6 +335,7 @@ CampaignProduct.belongsTo(PromotionalCampaign, {
 CampaignProduct.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
 CampaignProduct.belongsTo(Product, { foreignKey: 'giftProductId', as: 'giftProduct' });
 CampaignProduct.belongsTo(Category, { foreignKey: 'categoryId', as: 'category' });
+CampaignProduct.belongsTo(ProductBatch, { foreignKey: 'batchId', as: 'batch' });
 
 PromotionalCampaign.hasMany(PromotionApplication, {
   foreignKey: 'campaignId',

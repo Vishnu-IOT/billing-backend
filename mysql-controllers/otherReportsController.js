@@ -14,6 +14,7 @@ const REPORTS = ['sales-returns', 'purchase-returns', 'expiry-products', 'loyalt
 const SALES_RETURN_STATUS = ['RECORDED', 'ALL'];
 const SALES_RETURN_CONDITIONS = ['GOOD', 'DAMAGED', 'EXPIRED'];
 const PURCHASE_RETURN_STATUS = ['ACTIVE', 'CANCELLED', 'ALL'];
+const PURCHASE_RETURN_CONDITIONS = ['GOOD', 'DAMAGED', 'EXPIRED'];
 const REDEMPTION_STATUS = ['COMPLETED', 'REVERSED', 'ALL'];
 const EXPIRY_STATUS = ['EXPIRED', 'TODAY', 'WITHIN_7_DAYS', 'WITHIN_30_DAYS', 'WITHIN_60_DAYS', 'SAFE'];
 const BILL_TYPES = ['B2C', 'B2B'];
@@ -239,9 +240,15 @@ function buildPurchaseReturns(query, companyId) {
   const batchNumber = H.str(query.batchNumber);
   const reason = H.str(query.reason);
   const status = H.parseEnum('status', query.status, PURCHASE_RETURN_STATUS);
+  const returnCondition = H.parseEnum(
+    'returnCondition',
+    H.str(query.returnCondition),
+    PURCHASE_RETURN_CONDITIONS
+  );
   const userId = H.parseId('userId', query.userId);
   const search = H.str(query.search);
   if (status && status !== 'ALL') conditions.push(`pr.status = ${params.add(status)}`);
+  if (returnCondition) conditions.push(`pri.returnCondition = ${params.add(returnCondition)}`);
   if (invoiceNumber) conditions.push(`pu.invoiceNumber LIKE ${addLike(params, invoiceNumber)}`);
   if (returnNumber) conditions.push(`pr.returnNumber LIKE ${addLike(params, returnNumber)}`);
   if (supplierName) conditions.push(`pt.name LIKE ${addLike(params, supplierName)}`);
@@ -278,6 +285,7 @@ function buildPurchaseReturns(query, companyId) {
       pri.batchNumber,
       pri.quantity AS returnedQuantity,
       pri.quantityUnit,
+      pri.returnCondition,
       pri.purchaseRate AS purchasePrice,
       pri.totalAmount AS returnValue,
       pr.appliedToPayable,
@@ -542,6 +550,7 @@ const REPORT_COLUMNS = {
     ['returnNumber', 'Return Reference'], ['invoiceNumber', 'Original Purchase Invoice'],
     ['returnDate', 'Return Date'], ['supplierName', 'Supplier'], ['supplierPhone', 'Supplier Mobile'],
     ['productName', 'Product'], ['barcode', 'Barcode'], ['batchNumber', 'Batch'],
+    ['returnCondition', 'Return Condition'],
     ['returnedQuantity', 'Returned Quantity'], ['quantityUnit', 'Unit'],
     ['purchasePrice', 'Purchase Price'], ['returnValue', 'Return Value'],
     ['reason', 'Reason'], ['refundCreditStatus', 'Refund/Credit Status'],
@@ -701,7 +710,8 @@ function detailQuery(type, id, companyId) {
           u.name AS processedBy, JSON_ARRAYAGG(JSON_OBJECT(
             'productName', pri.productName, 'barcode', pri.barcode,
             'batchNumber', pri.batchNumber, 'quantity', pri.quantity,
-            'quantityUnit', pri.quantityUnit, 'purchasePrice', pri.purchaseRate,
+            'quantityUnit', pri.quantityUnit, 'returnCondition', pri.returnCondition,
+            'purchasePrice', pri.purchaseRate,
             'returnValue', pri.totalAmount, 'batchId', pri.productBatchId
           )) AS items
         FROM purchase_returns pr

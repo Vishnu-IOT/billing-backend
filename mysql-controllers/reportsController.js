@@ -91,9 +91,23 @@ function docConds(kind, f, p, { itemsDirect = false, searchCols = [] } = {}) {
   if (f.userId) conds.push(`${a}.userId = ${p.add(f.userId)}`);
 
   if (f.paymentMode) {
-    conds.push(
-      `EXISTS (SELECT 1 FROM ${c.payTable} _pm WHERE _pm.${c.payFk} = ${a}.id AND LOWER(_pm.paymentMode) = LOWER(${p.add(f.paymentMode)}))`
-    );
+    if (kind === 'sales') {
+      const normalizedMode = String(f.paymentMode).trim().toLowerCase();
+      const directKey = ['cash', 'card', 'upi', 'other'].includes(normalizedMode)
+        ? normalizedMode
+        : null;
+      const legacyMode = p.add(f.paymentMode);
+      const allocationCondition = directKey
+        ? `(JSON_VALID(${a}.paymentDetails) AND CAST(JSON_UNQUOTE(JSON_EXTRACT(${a}.paymentDetails, '$.${directKey}')) AS DECIMAL(12,2)) > 0)`
+        : '0';
+      conds.push(
+        `(EXISTS (SELECT 1 FROM payments_in _pm WHERE _pm.saleId = ${a}.id AND LOWER(_pm.paymentMode) = LOWER(${legacyMode})) OR ${allocationCondition})`
+      );
+    } else {
+      conds.push(
+        `EXISTS (SELECT 1 FROM ${c.payTable} _pm WHERE _pm.${c.payFk} = ${a}.id AND LOWER(_pm.paymentMode) = LOWER(${p.add(f.paymentMode)}))`
+      );
+    }
   }
 
   if (!f.status) conds.push(`${a}.paymentStatus <> 'Cancelled'`);
@@ -136,6 +150,25 @@ function lineFrom(kind, { user = false, party = 'left' } = {}) {
     ${party === 'inner' ? `JOIN parties pt ON pt.id = ${c.h}.partyId` : party === 'left' ? `LEFT JOIN parties pt ON pt.id = ${c.h}.partyId` : ''}`;
 }
 
+const SALES_LINE_ITEMS = `(SELECT saleId, productId, NULL AS quickSaleAliasId, productName,
+      sku, quantity, netRate, taxAmount, discountAmount, 'PRODUCT' AS itemType
+    FROM sales_items
+    UNION ALL
+    SELECT saleId, NULL AS productId, quickSaleAliasId, productNameSnapshot AS productName,
+      barcodeSnapshot AS sku, quantity, netAmount AS netRate, COALESCE(taxAmount, 0) AS taxAmount,
+      discountAmount, 'QUICK_SALE' AS itemType
+    FROM quick_sale_sale_items)`;
+
+function salesLineFrom({ user = false, party = 'left' } = {}) {
+  return `FROM ${SALES_LINE_ITEMS} si
+    JOIN sales s ON s.id = si.saleId
+    LEFT JOIN products pr ON pr.id = si.productId
+    LEFT JOIN categories cat ON cat.id = pr.categoryId
+    LEFT JOIN brands br ON br.id = pr.brandId
+    ${user ? 'LEFT JOIN users u ON u.id = s.userId' : ''}
+    ${party === 'inner' ? 'JOIN parties pt ON pt.id = s.partyId' : party === 'left' ? 'LEFT JOIN parties pt ON pt.id = s.partyId' : ''}`;
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // SALES
 // ════════════════════════════════════════════════════════════════════════════
@@ -159,15 +192,18 @@ const salesReport = H.handler(async (req, res) => {
     LEFT JOIN customers c ON c.id = s.customerId
     LEFT JOIN users u ON u.id = s.userId
     LEFT JOIN (SELECT saleId, SUM(quantity) AS qty, COUNT(*) AS lineCount FROM sales_items GROUP BY saleId) iq ON iq.saleId = s.id
-    LEFT JOIN (SELECT saleId, SUM(quantity) AS qty, COUNT(*) AS lineCount FROM quick_sale_sale_items GROUP BY saleId) qiq ON qiq.saleId = s.id
+    LEFT JOIN (SELECT saleId, SUM(quantity) AS qty, COUNT(*) AS lineCount, SUM(netAmount) AS totalAmount
+      FROM quick_sale_sale_items GROUP BY saleId) qiq ON qiq.saleId = s.id
     ${where(conds)}`;
 
   const baseSql = `SELECT s.id, s.invoiceNumber, s.saleDate, s.partyId, pt.name AS partyName, pt.GST AS partyGST,
       c.name AS customerName, s.userId, u.name AS userName, s.bill_type AS billType, s.paymentStatus,
       s.baseRate, s.tax, s.global_discount_amount AS globalDiscount, s.totalAmount,
+      s.paymentDetails,
       ${H.effPaid('s')} AS amountPaid, ${H.balanceDue('s')} AS balanceDue,
       COALESCE(iq.qty, 0) + COALESCE(qiq.qty, 0) AS totalQuantity,
       COALESCE(iq.lineCount, 0) + COALESCE(qiq.lineCount, 0) AS itemCount,
+      COALESCE(qiq.totalAmount, 0) AS quickSaleTotal,
       (SELECT GROUP_CONCAT(DISTINCT _pi.paymentMode ORDER BY _pi.paymentMode SEPARATOR ', ')
          FROM payments_in _pi WHERE _pi.saleId = s.id) AS paymentModes
     ${from}`;
@@ -175,13 +211,32 @@ const salesReport = H.handler(async (req, res) => {
   const summarySql = `SELECT COUNT(*) AS invoiceCount, SUM(s.totalAmount) AS totalAmount, SUM(s.tax) AS totalTax,
       SUM(s.global_discount_amount) AS totalGlobalDiscount, SUM(${H.effPaid('s')}) AS totalPaid,
       SUM(${H.balanceDue('s')}) AS totalBalanceDue,
-      SUM(COALESCE(iq.qty, 0) + COALESCE(qiq.qty, 0)) AS totalQuantity ${from}`;
+      SUM(COALESCE(iq.qty, 0) + COALESCE(qiq.qty, 0)) AS totalQuantity,
+      SUM(COALESCE(qiq.totalAmount, 0)) AS quickSaleTotal ${from}`;
 
   const out = await H.runPaged({
     baseSql, params: p, orderBy: sort.orderBy, pg,
-    numeric: ['baseRate', 'tax', 'globalDiscount', 'totalAmount', 'amountPaid', 'balanceDue', 'totalQuantity', 'itemCount'],
+    numeric: ['baseRate', 'tax', 'globalDiscount', 'totalAmount', 'amountPaid', 'balanceDue', 'totalQuantity', 'itemCount', 'quickSaleTotal'],
     summarySql,
-    summaryNumeric: ['invoiceCount', 'totalAmount', 'totalTax', 'totalGlobalDiscount', 'totalPaid', 'totalBalanceDue', 'totalQuantity'],
+    summaryNumeric: ['invoiceCount', 'totalAmount', 'totalTax', 'totalGlobalDiscount', 'totalPaid', 'totalBalanceDue', 'totalQuantity', 'quickSaleTotal'],
+  });
+  out.data = out.data.map((row) => {
+    const payment = H.parseSalesPaymentAllocations({
+      paymentDetails: row.paymentDetails,
+      legacyPaymentModes: row.paymentModes,
+      amountPaid: row.amountPaid,
+    });
+    const { paymentDetails, ...rest } = row;
+    return {
+      ...rest,
+      paymentModes: Object.keys(payment.paymentModeAmounts).join(', '),
+      paymentModeDisplay: Object.entries(payment.paymentModeAmounts)
+        .map(([mode, amount]) =>
+          amount == null ? mode : `${mode}: ₹${H.round2(amount).toFixed(2)}`
+        )
+        .join(', '),
+      paymentModeAmounts: payment.paymentModeAmounts,
+    };
   });
   return H.send(res, { ...out, filters: appliedFilters(f), sort: { sortBy: sort.sortKey, sortOrder: sort.order } });
 });
@@ -293,13 +348,17 @@ const salesByItem = H.handler(async (req, res) => {
     categoryName: 'categoryName', brandName: 'brandName',
   }, 'totalSales', 'DESC');
   const p = new Params();
-  const conds = docConds('sales', f, p, { itemsDirect: true, searchCols: ['si.productName', 'pr.sku', 'pr.barcode'] });
-  const from = `${lineFrom('sales', { party: 'none' })} ${where(conds)}`;
+  const conds = docConds('sales', f, p, { itemsDirect: true, searchCols: ['si.productName', 'si.sku', 'pr.barcode'] });
+  const from = `${salesLineFrom({ party: 'none' })} ${where(conds)}`;
 
-  const baseSql = `SELECT si.productId, si.productName, pr.sku, cat.category AS categoryName, br.name AS brandName,
+  const baseSql = `SELECT si.productId, si.quickSaleAliasId, si.itemType, si.productName,
+      COALESCE(si.sku, pr.sku) AS sku, cat.category AS categoryName, br.name AS brandName,
       ${LINE_SUM('si').replace('%TOTAL%', 'totalSales')}, COUNT(DISTINCT si.saleId) AS invoiceCount
-    ${from} GROUP BY si.productId, si.productName, pr.sku, cat.category, br.name`;
-  const summarySql = `SELECT COUNT(DISTINCT si.productId) AS productCount, SUM(si.quantity) AS totalQuantity, SUM(si.netRate) AS totalSales,
+    ${from} GROUP BY si.productId, si.quickSaleAliasId, si.itemType, si.productName, COALESCE(si.sku, pr.sku), cat.category, br.name`;
+  const summarySql = `SELECT COUNT(DISTINCT CASE
+        WHEN si.quickSaleAliasId IS NOT NULL THEN CONCAT('Q:', si.quickSaleAliasId)
+        ELSE CONCAT('P:', si.productId)
+      END) AS productCount, SUM(si.quantity) AS totalQuantity, SUM(si.netRate) AS totalSales,
       SUM(si.netRate - si.taxAmount) AS taxableValue, SUM(si.taxAmount) AS taxAmount, SUM(si.discountAmount) AS discountAmount,
       COUNT(DISTINCT s.id) AS invoiceCount ${from}`;
 
@@ -315,13 +374,17 @@ const itemSalesByUser = H.handler(async (req, res) => {
     userName: 'userName', productName: 'productName', totalQuantity: 'totalQuantity', totalSales: 'totalSales',
   }, 'userName', 'ASC');
   const p = new Params();
-  const conds = docConds('sales', f, p, { itemsDirect: true, searchCols: ['u.name', 'si.productName', 'pr.sku'] });
-  const from = `${lineFrom('sales', { user: true, party: 'none' })} ${where(conds)}`;
+  const conds = docConds('sales', f, p, { itemsDirect: true, searchCols: ['u.name', 'si.productName', 'si.sku', 'pr.barcode'] });
+  const from = `${salesLineFrom({ user: true, party: 'none' })} ${where(conds)}`;
 
-  const baseSql = `SELECT s.userId, COALESCE(u.name, 'Unassigned') AS userName, si.productId, si.productName,
+  const baseSql = `SELECT s.userId, COALESCE(u.name, 'Unassigned') AS userName, si.productId,
+      si.quickSaleAliasId, si.itemType, si.productName,
       ${LINE_SUM('si').replace('%TOTAL%', 'totalSales')}
-    ${from} GROUP BY s.userId, u.name, si.productId, si.productName`;
-  const summarySql = `SELECT COUNT(DISTINCT s.userId) AS userCount, COUNT(DISTINCT si.productId) AS productCount,
+    ${from} GROUP BY s.userId, u.name, si.productId, si.quickSaleAliasId, si.itemType, si.productName`;
+  const summarySql = `SELECT COUNT(DISTINCT s.userId) AS userCount, COUNT(DISTINCT CASE
+        WHEN si.quickSaleAliasId IS NOT NULL THEN CONCAT('Q:', si.quickSaleAliasId)
+        ELSE CONCAT('P:', si.productId)
+      END) AS productCount,
       SUM(si.quantity) AS totalQuantity, SUM(si.netRate) AS totalSales, SUM(si.netRate - si.taxAmount) AS taxableValue,
       SUM(si.taxAmount) AS taxAmount, SUM(si.discountAmount) AS discountAmount ${from}`;
 
@@ -337,13 +400,17 @@ const itemSalesByParty = H.handler(async (req, res) => {
     partyName: 'partyName', productName: 'productName', totalQuantity: 'totalQuantity', totalSales: 'totalSales',
   }, 'partyName', 'ASC');
   const p = new Params();
-  const conds = docConds('sales', f, p, { itemsDirect: true, searchCols: ['pt.name', 'si.productName', 'pr.sku'] });
-  const from = `${lineFrom('sales', { party: 'inner' })} ${where(conds)}`;
+  const conds = docConds('sales', f, p, { itemsDirect: true, searchCols: ['pt.name', 'si.productName', 'si.sku', 'pr.barcode'] });
+  const from = `${salesLineFrom({ party: 'inner' })} ${where(conds)}`;
 
-  const baseSql = `SELECT pt.id AS partyId, pt.name AS partyName, si.productId, si.productName,
+  const baseSql = `SELECT pt.id AS partyId, pt.name AS partyName, si.productId,
+      si.quickSaleAliasId, si.itemType, si.productName,
       ${LINE_SUM('si').replace('%TOTAL%', 'totalSales')}
-    ${from} GROUP BY pt.id, pt.name, si.productId, si.productName`;
-  const summarySql = `SELECT COUNT(DISTINCT pt.id) AS partyCount, COUNT(DISTINCT si.productId) AS productCount,
+    ${from} GROUP BY pt.id, pt.name, si.productId, si.quickSaleAliasId, si.itemType, si.productName`;
+  const summarySql = `SELECT COUNT(DISTINCT pt.id) AS partyCount, COUNT(DISTINCT CASE
+        WHEN si.quickSaleAliasId IS NOT NULL THEN CONCAT('Q:', si.quickSaleAliasId)
+        ELSE CONCAT('P:', si.productId)
+      END) AS productCount,
       SUM(si.quantity) AS totalQuantity, SUM(si.netRate) AS totalSales, SUM(si.netRate - si.taxAmount) AS taxableValue,
       SUM(si.taxAmount) AS taxAmount, SUM(si.discountAmount) AS discountAmount ${from}`;
 

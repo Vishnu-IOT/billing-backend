@@ -90,6 +90,18 @@ test('sales-return condition filter rejects conditions absent from the saved mod
   );
 });
 
+test('purchase-return report includes, filters, and exports return conditions', () => {
+  const result = reports.buildPurchaseReturns({ returnCondition: 'DAMAGED' }, 4);
+
+  assert.match(result.baseSql, /pri\.returnCondition = :p\d+/);
+  assert.match(result.baseSql, /pri\.returnCondition,/);
+  assert.ok(Object.values(result.params.values).includes('DAMAGED'));
+  assert.throws(
+    () => reports.buildPurchaseReturns({ returnCondition: 'NOT_RECORDED' }, 4),
+    (error) => error.status === 400 && /returnCondition/.test(error.message),
+  );
+});
+
 test('report normalization preserves configured three-decimal quantities and default two-decimal values', () => {
   const [row] = reportHelpers.normalize(
     [{ returnedQuantity: 1.23456, returnAmount: 12.3456 }],

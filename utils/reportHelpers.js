@@ -227,6 +227,109 @@ const run = (sql, replacements) =>
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
+const PAYMENT_METADATA_KEYS = new Set([
+  'method', 'mode', 'type', 'paymentmethod', 'amount', 'value',
+  'amountreceived', 'amountreturned', 'change', 'credit', 'creditamount',
+  'storecredit', 'storecreditamount', 'returncredit', 'returncreditamount',
+  'loyaltyredemption', 'loyaltyredemptionamount', 'loyaltypointsredeemed',
+  'remainingamount', 'paymentstatus', 'reference', 'referenceno',
+  'referenceid', 'transactionid', 'notes',
+]);
+
+const normalizePaymentKey = (value) =>
+  String(value || '').toLowerCase().replace(/[^a-z]/g, '');
+
+const canonicalPaymentMode = (value) => {
+  const key = normalizePaymentKey(value);
+  if (key.includes('cash')) return 'Cash';
+  if (key.includes('upi')) return 'UPI';
+  if (key.includes('card') || key.includes('creditcard') || key.includes('debitcard')) return 'Card';
+  if (key === 'netbanking' || key === 'bank') return 'Bank';
+  if (key === 'cheque' || key === 'check') return 'Cheque';
+  if (key === 'other' || key === 'others') return 'Other';
+  return String(value || '').trim() || null;
+};
+
+function parseStoredPaymentDetails(paymentDetails) {
+  let details = paymentDetails;
+  for (let attempt = 0; attempt < 2 && typeof details === 'string'; attempt += 1) {
+    try {
+      details = JSON.parse(details);
+    } catch (error) {
+      return null;
+    }
+  }
+  return details && typeof details === 'object' ? details : null;
+}
+
+function addPaymentAllocation(allocations, key, value) {
+  const mode = canonicalPaymentMode(key);
+  const amount = Number(value);
+  if (!mode || !Number.isFinite(amount) || amount <= 0) return;
+  allocations[mode] = round2((allocations[mode] || 0) + amount);
+}
+
+function parseSalesPaymentAllocations({ paymentDetails, paymentMethod, legacyPaymentModes, amountPaid }) {
+  const allocations = {};
+  const details = parseStoredPaymentDetails(paymentDetails);
+
+  const readEntry = (entry) => {
+    if (!entry || typeof entry !== 'object') return;
+    const mode = entry.method || entry.paymentMethod || entry.mode || entry.type;
+    const amount = entry.amount ?? entry.value;
+    if (mode != null && amount != null) addPaymentAllocation(allocations, mode, amount);
+  };
+
+  if (Array.isArray(details)) {
+    details.forEach(readEntry);
+  } else if (details) {
+    for (const [key, value] of Object.entries(details)) {
+      const normalizedKey = normalizePaymentKey(key);
+      if (PAYMENT_METADATA_KEYS.has(normalizedKey)) continue;
+      if (['payments', 'allocations', 'paymentallocations'].includes(normalizedKey)) {
+        if (Array.isArray(value)) value.forEach(readEntry);
+        continue;
+      }
+      if (value != null && typeof value !== 'object') {
+        addPaymentAllocation(allocations, key, value);
+      }
+    }
+  }
+
+  if (Object.keys(allocations).length === 0) {
+    String(legacyPaymentModes || '')
+      .split(',')
+      .map((mode) => canonicalPaymentMode(mode))
+      .filter(Boolean)
+      .forEach((mode) => {
+        if (!Object.prototype.hasOwnProperty.call(allocations, mode)) {
+          allocations[mode] = null;
+        }
+      });
+
+    if (
+      Object.keys(allocations).length === 0 &&
+      paymentMethod &&
+      Number(amountPaid || 0) > 0
+    ) {
+      allocations[canonicalPaymentMode(paymentMethod) || String(paymentMethod)] =
+        round2(Number(amountPaid));
+    }
+  }
+
+  const modes = Object.keys(allocations);
+  const amountText = modes
+    .filter((mode) => allocations[mode] !== null)
+    .map((mode) => `${mode}: ₹${allocations[mode].toFixed(2)}`)
+    .join(', ');
+
+  return {
+    paymentModes: modes.join(', '),
+    paymentAmounts: amountText,
+    paymentModeAmounts: allocations,
+  };
+}
+
 function normalize(rows, numericKeys, precisionByKey = {}) {
   return rows.map((r) => {
     const out = { ...r };
@@ -377,4 +480,5 @@ module.exports = {
   purchaseBalanceDue,
   partyTypeExpr,
   partyTypeCondition,
+  parseSalesPaymentAllocations,
 };

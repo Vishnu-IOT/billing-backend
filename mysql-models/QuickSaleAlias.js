@@ -57,6 +57,17 @@ const QuickSaleAlias = sequelize.define(
       references: { model: 'products', key: 'id' },
       onDelete: 'SET NULL',
     },
+    linkedProductBatchId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: { model: 'product_batches', key: 'id' },
+      onDelete: 'RESTRICT',
+    },
+    linkedQuantity: {
+      type: DataTypes.DECIMAL(15, 3),
+      allowNull: false,
+      defaultValue: 0,
+    },
     reviewStatus: {
       type: DataTypes.ENUM('PENDING', 'REVIEWED'),
       allowNull: false,
@@ -109,6 +120,10 @@ const QuickSaleAlias = sequelize.define(
       {
         fields: ['linkedProductId'],
         name: 'quick_sale_aliases_product_idx',
+      },
+      {
+        fields: ['linkedProductBatchId'],
+        name: 'quick_sale_aliases_batch_idx',
       },
     ],
   },

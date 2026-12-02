@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const path = require('node:path');
 const { Op } = require('sequelize');
+const { calculateInvoiceItem } = require('../utils/productMargin');
 
 const enginePath = path.resolve(__dirname, '../utils/promotionEngine.js');
 
@@ -48,6 +49,9 @@ const loadPromotionEngine = ({ campaigns = [], offers = [] } = {}) => {
             ) && where?.isActive === campaign.isActive;
           }),
         };
+      }
+      if (request === '../mysql-models/ProductBatch') {
+        return {};
       }
     }
     return originalLoad.call(this, request, parent, isMain);
@@ -308,6 +312,79 @@ test('product and category eligibility remain enforced by the promotion lookup',
   assert.equal(selected.offerType, 'FLAT_DISCOUNT');
 });
 
+test('batch-scoped promotions accept allocations drawn only from eligible batches', async () => {
+  const scopedCampaign = record({
+    id: 31,
+    productId: 12,
+    batchId: null,
+    batchIds: [5, 7],
+    isActive: true,
+    offerType: 'PERCENTAGE_DISCOUNT',
+    discountPercentage: 30,
+    eligibleBillType: 'B2C',
+    campaign: {
+      id: 11,
+      name: 'Batch campaign',
+      isActive: true,
+      priority: 100,
+      startDate: '2026-01-01T00:00:00.000Z',
+      endDate: '2026-01-20T00:00:00.000Z',
+    },
+  });
+  const scopedOffer = record({
+    id: 32,
+    productId: 12,
+    batchId: null,
+    batchIds: [5, 7],
+    isActive: true,
+    offerType: 'PERCENTAGE_DISCOUNT',
+    discountPercentage: 20,
+    priority: 50,
+    eligibleBillType: 'B2C',
+  });
+  const unscopedOffer = record({
+    id: 33,
+    productId: 12,
+    batchId: null,
+    isActive: true,
+    offerType: 'PERCENTAGE_DISCOUNT',
+    discountPercentage: 10,
+    priority: 10,
+    eligibleBillType: 'B2C',
+  });
+  const { getPromotionForProduct } = loadPromotionEngine({
+    campaigns: [scopedCampaign],
+    offers: [scopedOffer, unscopedOffer],
+  });
+  const selection = {
+    product: { id: 12, categoryId: 3 },
+    billType: 'B2C',
+    paidQuantity: 1,
+    now: new Date('2026-01-10T12:00:00.000Z'),
+  };
+
+  const selectedBatchOffer = await getPromotionForProduct({
+    ...selection,
+    batchIds: [5, 7],
+  });
+  assert.equal(selectedBatchOffer.source, 'CAMPAIGN');
+  assert.deepEqual(selectedBatchOffer.batchIds, [5, 7]);
+
+  const mixedBatchOffer = await getPromotionForProduct({
+    ...selection,
+    batchIds: [5, 6],
+  });
+  assert.equal(mixedBatchOffer.id, 33);
+  assert.equal(mixedBatchOffer.batchId, null);
+
+  const unspecifiedBatchOffer = await getPromotionForProduct(selection);
+  assert.equal(unspecifiedBatchOffer.id, 33);
+
+  const { promotionMatchesSelectedBatches } = loadPromotionEngine();
+  assert.equal(promotionMatchesSelectedBatches({ batchId: 5 }, [5]), true);
+  assert.equal(promotionMatchesSelectedBatches({ batchId: 5 }, [6]), false);
+});
+
 test('discount offer types return capped discount pricing and special price does not stack discounts', () => {
   const { promotionPricing } = loadPromotionEngine();
 
@@ -333,6 +410,33 @@ test('discount offer types return capped discount pricing and special price does
       discountAmount: 10,
     }, 100, 2),
     { price: 75, discountPercentage: 0, discountAmount: 0 }
+  );
+});
+
+test('percentage promotion fields allow invoice pricing to calculate the discount amount', () => {
+  const { promotionPricing, promotionDiscountFields } = loadPromotionEngine();
+  const promotion = {
+    offerType: 'PERCENTAGE_DISCOUNT',
+    discountPercentage: 20,
+  };
+  const fields = promotionDiscountFields(
+    promotion,
+    promotionPricing(promotion, 100, 2),
+  );
+  const line = calculateInvoiceItem(
+    { quantity: 2, price: 100, ...fields },
+    { sellingPriceType: 'WITHOUT_GST', taxRate: 0 },
+    'sale',
+  );
+
+  assert.deepEqual(fields, { discountPercentage: 20 });
+  assert.equal(line.discountAmount, 40);
+  assert.equal(line.netRate, 160);
+
+  const flatPromotion = { offerType: 'FLAT_DISCOUNT' };
+  assert.deepEqual(
+    promotionDiscountFields(flatPromotion, { discountAmount: 10 }),
+    { discountPercentage: 0, discountAmount: 10 },
   );
 });
 

@@ -363,6 +363,14 @@ const runMigrations = async (sequelize) => {
     sequelize.getQueryInterface(),
     require('sequelize')
   );
+  await require('../migrations/20261126100000-add-product-barcode-uniqueness').up(
+    sequelize.getQueryInterface(),
+    require('sequelize')
+  );
+  await require('../migrations/20261126110000-add-barcode-printer-settings').up(
+    sequelize.getQueryInterface(),
+    require('sequelize')
+  );
 
   // ── purchases ─────────────────────────────────────────────────────
   await safeAddColumn(sequelize, 'purchases', 'warehouseId', 'INT NOT NULL DEFAULT 1');

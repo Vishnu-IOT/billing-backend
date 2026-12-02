@@ -18,6 +18,7 @@ const loadPromotionController = ({
   giftStockQuantity,
   batches = [],
   sellingPriceType = 'WITHOUT_GST',
+  promotionOverride = null,
 }) => {
   const product = {
     id: 142,
@@ -63,7 +64,9 @@ const loadPromotionController = ({
       }]
     : [];
   const dependencies = {
-    '../mysql-models/PromotionalOffer': {},
+    '../mysql-models/PromotionalOffer': {
+      create: async (data) => data,
+    },
     '../mysql-models/PromotionalCampaign': {},
     '../mysql-models/CampaignProduct': {},
     '../mysql-models/Product': {
@@ -72,8 +75,16 @@ const loadPromotionController = ({
     '../mysql-models/Category': {},
     '../mysql-models/Sales-Items': {},
     '../mysql-models/ProductBatch': {
-      findAll: async ({ where } = {}) =>
-        Number(where?.productId) === giftProduct.id ? giftBatches : batches,
+      findByPk: async (id) =>
+        [...batches, ...giftBatches].find((batch) => Number(batch.id) === Number(id)) || null,
+      findAll: async ({ where } = {}) => {
+        if (where?.id?.[Op.in]) {
+          return [...batches, ...giftBatches].filter((batch) =>
+            where.id[Op.in].map(Number).includes(Number(batch.id))
+          );
+        }
+        return Number(where?.productId) === giftProduct.id ? giftBatches : batches;
+      },
       sum: async () => 0,
     },
     sequelize: { Op },
@@ -85,18 +96,41 @@ const loadPromotionController = ({
       resolveSalePricing: productMargin.resolveSalePricing,
     },
     '../utils/promotionEngine': {
-      getPromotionForProduct: async ({ paidQuantity }) => {
+    getPromotionForProduct: async ({ paidQuantity, batchIds }) => {
+      if (promotionOverride) {
+        if (
+          promotionOverride.batchId !== null &&
+          promotionOverride.batchId !== undefined &&
+          !(batchIds?.length === 1 && Number(batchIds[0]) === Number(promotionOverride.batchId))
+        ) {
+          return null;
+        }
+        return { ...promotionOverride };
+      }
         const freeQuantity = calculatePromotionalFreeQuantity({
           ...promotion,
           paidQuantity,
         });
         return freeQuantity > 0 ? { ...promotion, freeQuantity } : null;
       },
-      promotionPricing: (_promotion, price) => ({
-        price: Number(price),
-        discountPercentage: 0,
-        discountAmount: 0,
-      }),
+    promotionPricing: (selectedPromotion, price) => (
+      selectedPromotion?.offerType === 'PERCENTAGE_DISCOUNT'
+        ? {
+            price: Number(price),
+            discountPercentage: Number(selectedPromotion.discountPercentage),
+          }
+        : {
+            price: Number(price),
+            discountPercentage: 0,
+            discountAmount: 0,
+          }
+    ),
+    promotionDiscountFields: (selectedPromotion, pricing) => ({
+      discountPercentage: Number(pricing.discountPercentage) || 0,
+      ...(selectedPromotion.offerType === 'PERCENTAGE_DISCOUNT'
+        ? {}
+        : { discountAmount: Number(pricing.discountAmount) || 0 }),
+    }),
     },
     '../utils/inventoryStock': require('../utils/inventoryStock'),
   };
@@ -151,6 +185,63 @@ test('promotion preview counts an unbatched gift product as available stock', as
   assert.equal(response.body.data.promotion.freeQuantity, 2);
 });
 
+test('regular batch scope validation requires the batch to belong to the selected product', async () => {
+  const { createOffer } = loadPromotionController({
+    batches: [{
+      id: 5,
+      productId: 142,
+      batchNumber: 'OFFER-LOT',
+    }, {
+      id: 6,
+      productId: 142,
+      batchNumber: 'OFFER-LOT-2',
+    }],
+  });
+  const validResponse = makeResponse();
+
+  await createOffer({
+    body: {
+      name: 'Batch offer',
+      offerType: 'PERCENTAGE_DISCOUNT',
+      productId: 142,
+      batchId: 5,
+      discountPercentage: 20,
+    },
+  }, validResponse);
+
+  assert.equal(validResponse.statusCode, 201, JSON.stringify(validResponse.body));
+  assert.equal(validResponse.body.data.batchId, 5);
+
+  const multipleBatchesResponse = makeResponse();
+  await createOffer({
+    body: {
+      name: 'Multi-batch offer',
+      offerType: 'PERCENTAGE_DISCOUNT',
+      productId: 142,
+      batchIds: [5, 6, 5],
+      discountPercentage: 20,
+    },
+  }, multipleBatchesResponse);
+
+  assert.equal(multipleBatchesResponse.statusCode, 201);
+  assert.equal(multipleBatchesResponse.body.data.batchId, null);
+  assert.deepEqual(multipleBatchesResponse.body.data.batchIds, [5, 6]);
+
+  const invalidResponse = makeResponse();
+  await createOffer({
+    body: {
+      name: 'Wrong batch offer',
+      offerType: 'PERCENTAGE_DISCOUNT',
+      productId: 77,
+      batchId: 5,
+      discountPercentage: 20,
+    },
+  }, invalidResponse);
+
+  assert.equal(invalidResponse.statusCode, 400);
+  assert.match(invalidResponse.body.message, /batchId must belong to the selected product/);
+});
+
 test('promotion preview rejects a gift only when product and batch stock are empty', async () => {
   const { previewPromotion } = loadPromotionController({ giftStockQuantity: 0 });
   const response = makeResponse();
@@ -173,6 +264,87 @@ test('FREE_GIFT qualifies at the configured paid threshold and respects the exac
   assert.equal(response.statusCode, 200);
   assert.equal(response.body.data.promotion.freeQuantity, 2);
   assert.equal(response.body.data.promotion.giftAvailableQuantity, 2);
+});
+
+test('percentage promotion preview applies the discount instead of an explicit zero amount', async () => {
+  const { previewPromotion } = loadPromotionController({
+    giftStockQuantity: 0,
+    promotionOverride: {
+      id: 9,
+      source: 'REGULAR',
+      name: 'Percentage offer',
+      offerType: 'PERCENTAGE_DISCOUNT',
+      discountPercentage: 20,
+      freeQuantity: 0,
+    },
+  });
+  const response = makeResponse();
+
+  await previewPromotion(request, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.data.pricing.discountAmount, 80);
+  assert.equal(response.body.data.pricing.payableAmount, 320);
+});
+
+test('batch-scoped promotion preview prices only its selected batch', async () => {
+  const { previewPromotion } = loadPromotionController({
+    giftStockQuantity: 0,
+    batches: [
+      {
+        id: 5,
+        productId: 142,
+        batchNumber: 'OFFER-LOT',
+        availableQuantity: 8,
+        mrp: 150,
+        salePrice: 100,
+        discount: 0,
+        gstPercentage: 0,
+        expiryDate: null,
+      },
+      {
+        id: 6,
+        productId: 142,
+        batchNumber: 'OTHER-LOT',
+        availableQuantity: 8,
+        mrp: 150,
+        salePrice: 100,
+        discount: 0,
+        gstPercentage: 0,
+        expiryDate: null,
+      },
+    ],
+    promotionOverride: {
+      id: 12,
+      batchId: 5,
+      source: 'REGULAR',
+      name: 'Batch percentage offer',
+      offerType: 'PERCENTAGE_DISCOUNT',
+      discountPercentage: 20,
+      freeQuantity: 0,
+    },
+  });
+  const scopedResponse = makeResponse();
+
+  await previewPromotion({
+    ...request,
+    query: { ...request.query, batchId: '5' },
+  }, scopedResponse);
+
+  assert.equal(scopedResponse.statusCode, 200);
+  assert.equal(scopedResponse.body.data.promotion.batchId, 5);
+  assert.equal(scopedResponse.body.data.pricing.discountAmount, 80);
+  assert.equal(scopedResponse.body.data.pricing.payableAmount, 320);
+
+  const otherBatchResponse = makeResponse();
+  await previewPromotion({
+    ...request,
+    query: { ...request.query, batchId: '6' },
+  }, otherBatchResponse);
+
+  assert.equal(otherBatchResponse.statusCode, 200);
+  assert.equal(otherBatchResponse.body.data.promotion, null);
+  assert.equal(otherBatchResponse.body.data.pricing.payableAmount, 400);
 });
 
 test('FREE_GIFT does not require gift stock before the qualifying quantity is reached', async () => {

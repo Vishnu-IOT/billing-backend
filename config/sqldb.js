@@ -11,13 +11,15 @@ const sequelize = new Sequelize(
     dialect: "mysql",
     timezone: "+05:30", // India timezone
 
-    pool: {
-      max: 5,
-      min: 0,
-      acquire: 30000,
-      idle: 10000,
-      evict: 1000,
-    },
+    // pool: {
+    //   max: 5,
+    //   min: 0,
+    //   acquire: 30000,
+    //   idle: 10000,
+    //   evict: 1000,
+    // },
+
+    pool: { max: 5, min: 2, acquire: 30000, idle: 300000, evict: 60000 },
 
     logging: false,
   },

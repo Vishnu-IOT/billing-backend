@@ -48,9 +48,17 @@ const {
   calculateLoyaltyRedemption,
   prorateLoyaltyPoints,
 } = require('../utils/loyaltyRedemption');
-const { allocateBatchStock, restoreBatchStock } = require('../utils/inventoryBatches');
+const {
+  allocateBatchStock,
+  getFifoPaidBatchIds,
+  restoreBatchStock,
+} = require('../utils/inventoryBatches');
 const { adjustedUnbatchedAverageCost } = require('../utils/inventoryValuation');
-const { getPromotionForProduct, promotionPricing } = require('../utils/promotionEngine');
+const {
+  getPromotionForProduct,
+  promotionPricing,
+  promotionDiscountFields,
+} = require('../utils/promotionEngine');
 const { hasRecordedPayment } = require('../utils/saleCancellation');
 const { groupNormalizedSaleItems } = require('../utils/saleLineGroups');
 const {
@@ -64,11 +72,61 @@ const {
 const {
   buildStoredPaymentDetails,
   recalculatePosShiftTotals,
+  parsePaymentDetails,
 } = require('../utils/posShiftAggregation');
+const {
+  buildSalePaymentBreakdown,
+  calculatePaymentRoundOff,
+  fromCents,
+  toCents,
+} = require('../utils/salePaymentBreakdown');
+const {
+  buildSaleReturnAllocations,
+  capReturnLineAmounts,
+  calculateReturnAllocation,
+} = require('../utils/saleReturnAllocation');
 const {
   normalizeSalesReturnCondition,
   normalizeReturnCreditItems,
 } = require('../utils/salesReturnCondition');
+const {
+  conditionStockField,
+  nextConditionQuantity,
+} = require('../utils/batchConditionStock');
+
+const attachSalePaymentBreakdowns = async (sales, transaction) => {
+  if (!sales.length) return [];
+  const saleIds = sales.map((sale) => Number(sale.id));
+  const redemptions = await LoyaltyRedemption.findAll({
+    where: { saleId: { [Op.in]: saleIds } },
+    attributes: [
+      'id',
+      'saleId',
+      'pointsRedeemed',
+      'pointsReversed',
+      'rewardValue',
+    ],
+    ...(transaction ? { transaction } : {}),
+  });
+  const redemptionBySaleId = new Map(
+    redemptions.map((redemption) => [
+      Number(redemption.saleId),
+      redemption,
+    ]),
+  );
+  return sales.map((sale) => {
+    const record = sale.toJSON();
+    const publicRecord = { ...record };
+    delete publicRecord.paymentDetails;
+    return {
+      ...publicRecord,
+      ...buildSalePaymentBreakdown(
+        record,
+        redemptionBySaleId.get(Number(record.id)),
+      ),
+    };
+  });
+};
 
 const restoreUnbatchedProductStock = async ({
   product,
@@ -109,6 +167,8 @@ const getInvoices = async (req, res) => {
         'partyId',
         'invoiceNumber',
         'totalAmount',
+        'returnCreditAmount',
+        'paymentDetails',
         'roundOff',
         'amountPaid',
         'paymentStatus',
@@ -164,12 +224,16 @@ const getInvoices = async (req, res) => {
             },
           ],
         },
-        { model: QuickSaleSaleItem, as: 'QuickSaleItems' },
+        {
+          model: QuickSaleSaleItem,
+          as: 'QuickSaleItems',
+          include: [{ model: QuickSaleAlias, as: 'alias' }],
+        },
       ],
       order: [["saleDate", "DESC"], ["id", "DESC"]],
     });
 
-    return res.status(200).json(invoices);
+    return res.status(200).json(await attachSalePaymentBreakdowns(invoices));
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }
@@ -220,12 +284,15 @@ const getInvoicesByDate = async (req, res) => {
       where: whereClause, // ✅ ADD THIS
       attributes: [
         'saleDate',
+        'createdAt',
         'id',
         'partyId',
         'tax',
         'baseRate',
         'invoiceNumber',
         'totalAmount',
+        'returnCreditAmount',
+        'paymentDetails',
         'roundOff',
         'amountPaid',
         'paymentStatus',
@@ -281,12 +348,16 @@ const getInvoicesByDate = async (req, res) => {
             },
           ],
         },
-        { model: QuickSaleSaleItem, as: 'QuickSaleItems' },
+        {
+          model: QuickSaleSaleItem,
+          as: 'QuickSaleItems',
+          include: [{ model: QuickSaleAlias, as: 'alias' }],
+        },
       ],
       order: [["saleDate", "DESC"], ["id", "DESC"]],
     });
 
-    return res.status(200).json(invoices);
+    return res.status(200).json(await attachSalePaymentBreakdowns(invoices));
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }
@@ -349,7 +420,11 @@ const getInvoiceById = async (req, res) => {
             },
           ],
         },
-        { model: QuickSaleSaleItem, as: 'QuickSaleItems' },
+        {
+          model: QuickSaleSaleItem,
+          as: 'QuickSaleItems',
+          include: [{ model: QuickSaleAlias, as: 'alias' }],
+        },
         { model: PromotionApplication, as: 'promotionApplications' },
       ],
     });
@@ -357,7 +432,8 @@ const getInvoiceById = async (req, res) => {
     if (!invoice) {
       return res.status(404).json({ message: 'Invoice not found' });
     }
-    return res.status(200).json(invoice);
+    const [invoiceWithBreakdown] = await attachSalePaymentBreakdowns([invoice]);
+    return res.status(200).json(invoiceWithBreakdown);
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }
@@ -565,9 +641,11 @@ const reverseLoyaltyForSaleReturn = async ({
     )
   );
   const returnedAmount = returnRows.reduce(
-    (total, row) => total + Number(row.returnedAmount || 0),
+    (total, row) =>
+      total + Number(row.grossReturnedAmount ?? row.returnedAmount ?? 0),
     quickSaleReturnRows.reduce(
-      (total, row) => total + Number(row.returnedAmount || 0),
+      (total, row) =>
+        total + Number(row.grossReturnedAmount ?? row.returnedAmount ?? 0),
       0,
     ),
   );
@@ -626,12 +704,64 @@ const reverseLoyaltyForSaleReturn = async ({
     }, { transaction });
   }
 
+  const allReturnRows = [...returnRows, ...quickSaleReturnRows];
   for (const redemption of redemptions) {
-    const targetReversal = prorateLoyaltyPoints(
-      redemption.pointsRedeemed,
-      returnedAmount,
-      saleReturnBasis
+    const loyaltyAmountReturned = allReturnRows.reduce(
+      (total, row) =>
+        total + Math.max(
+          0,
+          Number(row.loyaltyRedemptionRestoredAmount || 0),
+        ),
+      0,
     );
+    const pointsRepresentedByReturnRows = allReturnRows.reduce(
+      (total, row) => total + Math.max(0, Number(row.loyaltyPointsRestored || 0)),
+      0,
+    );
+    const rewardValue = Number(redemption.rewardValue || 0);
+    const alreadyReversed = Number(redemption.pointsReversed || 0);
+    const legacyReturnedAmount = allReturnRows.reduce(
+      (total, row) =>
+        row.grossReturnedAmount == null &&
+        row.loyaltyRedemptionRestoredAmount == null
+          ? total + Math.max(0, Number(row.returnedAmount || 0))
+          : total,
+      0,
+    );
+    const legacyTargetPoints = prorateLoyaltyPoints(
+      redemption.pointsRedeemed,
+      legacyReturnedAmount,
+      saleReturnBasis,
+    );
+    const untrackedRestoredValue =
+      Number(redemption.pointsRedeemed) > 0 && rewardValue > 0
+        ? rewardValue *
+          Math.max(
+            0,
+            alreadyReversed -
+              pointsRepresentedByReturnRows -
+              legacyTargetPoints,
+          ) /
+          Number(redemption.pointsRedeemed)
+        : 0;
+    const legacyLoyaltyValue = saleReturnBasis > 0
+      ? rewardValue *
+        Math.min(legacyReturnedAmount, saleReturnBasis) /
+        saleReturnBasis
+      : 0;
+    const targetReversal = rewardValue > 0
+      ? prorateLoyaltyPoints(
+          redemption.pointsRedeemed,
+          loyaltyAmountReturned +
+            legacyLoyaltyValue +
+            untrackedRestoredValue,
+          rewardValue,
+        )
+      : prorateLoyaltyPoints(
+          redemption.pointsRedeemed,
+          returnedAmount,
+          saleReturnBasis,
+        );
     const pointsToRestore = Math.max(
       0,
       targetReversal - Number(redemption.pointsReversed || 0)
@@ -663,6 +793,10 @@ const reverseLoyaltyForSaleReturn = async ({
       saleId: sale.id,
       performedBy: performedBy || null,
       idempotencyKey: `return-sale-${returnRecord.id}-redemption-${redemption.id}`,
+    }, { transaction });
+    await returnRecord.update({
+      loyaltyPointsRestored:
+        Number(returnRecord.loyaltyPointsRestored || 0) + pointsToRestore,
     }, { transaction });
   }
   await customer.update({ loyalty_points: balanceAfter }, { transaction });
@@ -802,7 +936,10 @@ const createInvoice = async (req, res) => {
     }
     let validatedQuickSaleInputs;
     try {
-      validatedQuickSaleInputs = quickSaleItems.map(validateQuickSaleInput);
+      validatedQuickSaleInputs = quickSaleItems.map((item) => ({
+        ...validateQuickSaleInput(item),
+        cartOrder: item.cartOrder,
+      }));
     } catch (validationError) {
       throw Object.assign(validationError, { status: 400 });
     }
@@ -853,6 +990,7 @@ const createInvoice = async (req, res) => {
     }
 
     let customerId = null;
+    let customerName = null;
     let loyaltyPointsEarned = 0;
     let loyaltyPointsBalance = null;
     let loyaltyPointsRedeemed = 0;
@@ -1299,10 +1437,21 @@ const createInvoice = async (req, res) => {
         quantity: group.paidQuantity,
         quantityUnit: group.quantityUnit,
       };
+      const promotionBatchIds = manualAllocations
+        ? [...new Set(manualAllocations.map((allocation) => allocation.batchId))]
+        : await getFifoPaidBatchIds({
+          productId: product.id,
+          paidQuantity: group.paidQuantity,
+          useProductStockOnly,
+          requireBatchStock: requireBatchPricing,
+          companyId,
+          transaction,
+        });
       const promotion = await getPromotionForProduct({
         product,
         billType: bill_type,
         paidQuantity: group.paidQuantity,
+        batchIds: promotionBatchIds,
         companyId,
         transaction,
       });
@@ -1398,6 +1547,12 @@ const createInvoice = async (req, res) => {
           pricingRule.discountAmount = Math.max(0, allocationDiscount);
           promotionDiscountAllocated += allocationDiscount;
         }
+        const promotionFields = promotion
+          ? promotionDiscountFields(promotion, pricingRule)
+          : {
+              discountPercentage: standardDiscountPercentage,
+              discountAmount: item.discountAmount,
+            };
         const entryPricing = calculateInvoiceItem(
           {
             ...item,
@@ -1406,12 +1561,7 @@ const createInvoice = async (req, res) => {
             freeQuantity: allocation.freeQuantity,
             totalQuantity: allocation.quantity,
             price: pricingRule.price,
-            discountPercentage: promotion
-              ? (pricingRule.discountPercentage || 0)
-              : standardDiscountPercentage,
-            discountAmount: promotion
-              ? (pricingRule.discountAmount || 0)
-              : item.discountAmount,
+            ...promotionFields,
           },
           allocationProduct,
           'sale'
@@ -1420,6 +1570,7 @@ const createInvoice = async (req, res) => {
         const createdItem = await SalesItem.create(
           {
             saleId: invoice.id,
+            cartOrder: item.cartOrder ?? null,
             productId: item.productId,
             productName: item.productName || product.name,
             quantity: Number(allocation.quantity),
@@ -1459,6 +1610,8 @@ const createInvoice = async (req, res) => {
             promotionId: promotion
               ? (promotion.source === 'CAMPAIGN' ? promotion.campaignId : promotion.id)
               : null,
+            promotionBatchId: allocation.batch?.id || null,
+            promotionBatchNo: allocation.batch?.batchNumber || null,
             promoApplicationId: applicationId,
             itemRole: 'QUALIFYING',
           },
@@ -1545,6 +1698,7 @@ const createInvoice = async (req, res) => {
           }, allocationGiftProduct, 'sale');
           const createdGiftItem = await SalesItem.create({
             saleId: invoice.id,
+            cartOrder: item.cartOrder ?? null,
             productId: giftProduct.id,
             productName: giftProduct.name,
             quantity: Number(allocation.quantity),
@@ -1581,6 +1735,8 @@ const createInvoice = async (req, res) => {
             ),
             promotionSource: promotion.source,
             promotionId: promotion.source === 'CAMPAIGN' ? promotion.campaignId : promotion.id,
+            promotionBatchId: allocation.batch?.id || null,
+            promotionBatchNo: allocation.batch?.batchNumber || null,
             promoApplicationId: applicationId,
             itemRole: 'GIFT',
           }, { transaction });
@@ -1714,6 +1870,7 @@ const createInvoice = async (req, res) => {
           };
       const createdItem = await QuickSaleSaleItem.create({
         saleId: invoice.id,
+        cartOrder: quickSaleInput.cartOrder ?? null,
         quickSaleAliasId: alias.id,
         productNameSnapshot: quickSaleInput.name,
         barcodeSnapshot: quickSaleInput.barcode,
@@ -1829,6 +1986,7 @@ const createInvoice = async (req, res) => {
         transaction,
       });
       customerId = customer?.id || null;
+      customerName = customer?.name || null;
       loyaltyPointsBalance = customer?.loyalty_points == null
         ? null
         : Number(customer.loyalty_points);
@@ -1842,6 +2000,14 @@ const createInvoice = async (req, res) => {
         transaction,
       }) || 0);
     }
+    const paymentRoundOff = bill_type === 'B2C'
+      ? calculatePaymentRoundOff(
+          totals.totalAmount,
+          returnCreditAmount,
+          loyaltyRedemptionAmount,
+          appSettings?.paymentRoundOff !== false,
+        )
+      : 0;
 
     for (let index = 0; index < lineItems.length; index += 1) {
       const entry = lineItems[index];
@@ -1895,32 +2061,20 @@ const createInvoice = async (req, res) => {
           : hasPendingQuickSaleItems
             ? 'SALES_RECEIPT_GST_PENDING'
             : 'RETAIL_INVOICE',
-        ...(bill_type === 'B2C' && shiftId
-          ? {
-              paymentDetails: JSON.stringify(buildStoredPaymentDetails({
-                paymentDetails,
-                paymentMethod,
-                totalAmount: totals.totalAmount,
-                returnCreditAmount,
-                loyaltyRedemptionAmount,
-                returnCredit: appliedReturnCredit && {
-                  code: appliedReturnCredit.code,
-                  amount: returnCreditAmount,
-                  remainingAmount: Number(appliedReturnCredit.remainingAmount),
-                },
-              })),
-            }
-          : appliedReturnCredit && {
-          paymentDetails: JSON.stringify({
-            ...(paymentDetails && typeof paymentDetails === 'object'
-              ? paymentDetails
-              : {}),
-            returnCredit: {
+        ...(bill_type === 'B2C' && {
+          paymentDetails: JSON.stringify(buildStoredPaymentDetails({
+            paymentDetails,
+            paymentMethod,
+            totalAmount: totals.totalAmount,
+            returnCreditAmount,
+            loyaltyRedemptionAmount,
+            paymentRoundOff,
+            returnCredit: appliedReturnCredit && {
               code: appliedReturnCredit.code,
               amount: returnCreditAmount,
               remainingAmount: Number(appliedReturnCredit.remainingAmount),
             },
-          }),
+          })),
         }),
       },
       { transaction }
@@ -2002,6 +2156,16 @@ const createInvoice = async (req, res) => {
         saleDate: invoice.saleDate,
         totalAmount: invoice.totalAmount,
         roundOff: invoice.roundOff,
+        paymentRoundOff,
+        finalPayableAmount: Math.max(
+          0,
+          Number((
+            Number(totals.totalAmount) -
+            returnCreditAmount -
+            loyaltyRedemptionAmount +
+            paymentRoundOff
+          ).toFixed(2)),
+        ),
         returnCredit: appliedReturnCredit
           ? {
               code: appliedReturnCredit.code,
@@ -2014,6 +2178,7 @@ const createInvoice = async (req, res) => {
         taxDocumentType: invoice.taxDocumentType,
         gstClassificationPending: hasPendingQuickSaleItems,
         customerId,
+        customerName,
         loyaltyPointsEarned,
         loyaltyPointsBalance,
         loyaltyPointsRedeemed,
@@ -2156,10 +2321,15 @@ const updateInvoiceById = async (req, res) => {
       placeOfSupplyStateCode,
       paymentMethod,
       paymentDetails,
-      returnCreditAmount,
       useProductStockOnly: useProductStockOnlyRequested = false,
       items,
+      quickSaleItems,
     } = req.body;
+    const hasQuickSaleItems = Object.prototype.hasOwnProperty.call(
+      req.body,
+      'quickSaleItems',
+    );
+    if (!Array.isArray(items)) items = [];
     let requireBatchPricing = String(bill_type || '').toUpperCase() === 'B2C';
     let useProductStockOnly =
       requireBatchPricing &&
@@ -2181,22 +2351,45 @@ const updateInvoiceById = async (req, res) => {
     const invoice = await Sale.findOne({
       where: { id, companyId: req.user.companyId },
       transaction,
+      lock: transaction.LOCK.UPDATE,
     });
 
     if (!invoice) {
       await transaction.rollback();
       return res.status(404).json({ message: 'Invoice not found' });
     }
-    if (await QuickSaleSaleItem.count({ where: { saleId: invoice.id }, transaction })) {
-      throw Object.assign(
-        new Error('Invoices containing Quick Sale items cannot be edited; use the return or cancellation workflow to preserve their tax and payment history'),
-        { status: 409 },
-      );
-    }
-
     requireBatchPricing =
       String(bill_type || invoice.bill_type || '').toUpperCase() === 'B2C';
     bill_type = bill_type || invoice.bill_type;
+    const savedPaymentDetails = parsePaymentDetails(invoice.paymentDetails);
+    const savedLoyaltyRedemption = bill_type === 'B2C'
+      ? await LoyaltyRedemption.findOne({
+          where: { saleId: invoice.id },
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        })
+      : null;
+    const savedReturnCreditAmount = bill_type === 'B2C'
+      ? Math.max(0, Number(invoice.returnCreditAmount || 0))
+      : 0;
+    const savedLoyaltyRedemptionAmount = bill_type === 'B2C'
+      ? Math.max(
+          0,
+          Number(
+            savedLoyaltyRedemption?.rewardValue ??
+              savedPaymentDetails?.loyaltyRedemptionAmount ??
+              0,
+          ),
+        )
+      : 0;
+    const savedLoyaltyPointsRedeemed = bill_type === 'B2C'
+      ? Number(
+          savedLoyaltyRedemption?.pointsRedeemed ??
+            savedPaymentDetails?.loyaltyPointsRedeemed ??
+            0,
+        )
+      : 0;
+    const savedReturnCreditDetails = savedPaymentDetails?.returnCredit || null;
     useProductStockOnly =
       requireBatchPricing && useProductStockOnlyRequested === true;
     if (requireBatchPricing && useProductStockOnly) {
@@ -2353,16 +2546,49 @@ const updateInvoiceById = async (req, res) => {
       });
     }
 
-    if (!items || items.length === 0) {
-      return res.status(400).json({ message: 'No invoice items' });
-    }
-
     // 1️⃣ Get existing items
     const existingItems = await SalesItem.findAll({
       where: { saleId: id },
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
+    const existingQuickSaleItems = await QuickSaleSaleItem.findAll({
+      where: { saleId: id },
+      include: [{ model: QuickSaleAlias, as: 'alias' }],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (
+      hasQuickSaleItems &&
+      (!Array.isArray(quickSaleItems) ||
+        (quickSaleItems.length > 0 && bill_type !== 'B2C'))
+    ) {
+      throw Object.assign(
+        new Error('Quick Sale items must be an array and are only supported on B2C invoices'),
+        { status: 400 },
+      );
+    }
+    if (
+      existingQuickSaleItems.length > 0 &&
+      (await QuickSaleReturn.count({
+        where: { saleId: id },
+        transaction,
+      }))
+    ) {
+      throw Object.assign(
+        new Error('An invoice with returned Quick Sale items cannot be edited'),
+        { status: 400 },
+      );
+    }
+    if (
+      items.length === 0 &&
+      (hasQuickSaleItems
+        ? quickSaleItems.length === 0
+        : existingQuickSaleItems.length === 0)
+    ) {
+      await transaction.rollback();
+      return res.status(400).json({ message: 'No invoice items' });
+    }
 
     // 2️⃣ Restore stock from old items
     for (const item of existingItems) {
@@ -2543,45 +2769,359 @@ const updateInvoiceById = async (req, res) => {
       }
     }
 
+    const incomingQuickSaleItems = hasQuickSaleItems
+      ? quickSaleItems
+      : existingQuickSaleItems.map((item) => ({
+          quickSaleItemId: item.id,
+          quickSaleAliasId: item.quickSaleAliasId,
+          cartOrder: item.cartOrder,
+          name: item.productNameSnapshot,
+          barcode: item.barcodeSnapshot,
+          mrp: item.mrp,
+          sellingPrice: item.sellingPrice,
+          quantity: item.quantity,
+        }));
+    const hasNewQuickSaleItems = incomingQuickSaleItems.some(
+      (item) => !item?.quickSaleItemId,
+    );
+    if (
+      hasNewQuickSaleItems &&
+      bill_type !== 'B2C'
+    ) {
+      throw Object.assign(
+        new Error('Quick Sale items are only supported on B2C invoices'),
+        { status: 400 },
+      );
+    }
+    if (
+      hasNewQuickSaleItems &&
+      !req.isSystemAdministrator &&
+      !req.permissions?.has('quick-sales.creation.create')
+    ) {
+      throw Object.assign(
+        new Error('Permission required: quick-sales.creation.create'),
+        { status: 403 },
+      );
+    }
+
+    const existingQuickSaleById = new Map(
+      existingQuickSaleItems.map((item) => [Number(item.id), item]),
+    );
+    const retainedQuickSaleIds = new Set();
+    for (const rawItem of incomingQuickSaleItems) {
+      let quickSaleInput;
+      try {
+        quickSaleInput = validateQuickSaleInput({
+          name: rawItem?.name || rawItem?.productNameSnapshot || rawItem?.productName,
+          barcode: rawItem?.barcode ?? rawItem?.barcodeSnapshot,
+          mrp: rawItem?.mrp,
+          sellingPrice: rawItem?.sellingPrice ?? rawItem?.price,
+          quantity: rawItem?.quantity,
+        });
+      } catch (validationError) {
+        throw Object.assign(validationError, { status: 400 });
+      }
+
+      const requestedItemId = rawItem?.quickSaleItemId;
+      let createdItem;
+      let alias;
+      let pricingAlias;
+      if (requestedItemId != null) {
+        const existingItemId = Number(requestedItemId);
+        createdItem = existingQuickSaleById.get(existingItemId);
+        if (!Number.isInteger(existingItemId) || !createdItem) {
+          throw Object.assign(
+            new Error('Quick Sale item does not belong to this invoice'),
+            { status: 400 },
+          );
+        }
+        if (
+          rawItem.quickSaleAliasId != null &&
+          Number(rawItem.quickSaleAliasId) !== Number(createdItem.quickSaleAliasId)
+        ) {
+          throw Object.assign(
+            new Error('Quick Sale item mapping cannot be changed while editing an invoice'),
+            { status: 400 },
+          );
+        }
+        alias = createdItem.alias;
+        if (
+          !alias ||
+          Number(alias.companyId) !== Number(snapshotCompanyId)
+        ) {
+          throw Object.assign(
+            new Error('Quick Sale item mapping does not belong to this company'),
+            { status: 403 },
+          );
+        }
+        retainedQuickSaleIds.add(existingItemId);
+        pricingAlias = {
+          gstVerificationStatus: createdItem.gstVerificationStatus,
+          verifiedTaxRate: createdItem.taxPercentage,
+          verifiedPriceType: createdItem.priceTypeSnapshot,
+        };
+        await createdItem.update(
+          {
+            productNameSnapshot: quickSaleInput.name,
+            barcodeSnapshot: quickSaleInput.barcode,
+            mrp: quickSaleInput.mrp,
+            sellingPrice: quickSaleInput.sellingPrice,
+            quantity: quickSaleInput.quantity,
+            cartOrder: rawItem.cartOrder ?? createdItem.cartOrder,
+          },
+          { transaction },
+        );
+      } else {
+        const registeredName = await Product.findOne({
+          where: Sequelize.where(
+            Sequelize.fn('LOWER', Sequelize.fn('TRIM', Sequelize.col('name'))),
+            normalizeQuickSaleName(quickSaleInput.name),
+          ),
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (registeredName) {
+          throw Object.assign(
+            new Error(
+              `${quickSaleInput.name} matches registered product ${registeredName.id}. Add it through the regular product search.`,
+            ),
+            { status: 409 },
+          );
+        }
+        if (quickSaleInput.barcode) {
+          const code = quickSaleInput.barcode.toLowerCase();
+          const productCodeWhere = {
+            [Op.or]: [
+              Sequelize.where(Sequelize.fn('LOWER', Sequelize.col('barcode')), code),
+              Sequelize.where(Sequelize.fn('LOWER', Sequelize.col('sku')), code),
+            ],
+          };
+          const registeredProduct = await Product.findOne({
+            where: productCodeWhere,
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+          });
+          const registeredVariant = registeredProduct
+            ? null
+            : await ProductVariant.findOne({
+                where: productCodeWhere,
+                transaction,
+                lock: transaction.LOCK.UPDATE,
+              });
+          if (registeredProduct || registeredVariant) {
+            throw Object.assign(
+              new Error(
+                `Barcode ${quickSaleInput.barcode} belongs to a registered product. Refresh the product list and add it as a regular sale item.`,
+              ),
+              { status: 409 },
+            );
+          }
+        }
+
+        alias = await QuickSaleAlias.findOne({
+          where: {
+            companyId: snapshotCompanyId,
+            identityKey: quickSaleInput.identityKey,
+          },
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (!alias) {
+          alias = await QuickSaleAlias.create(
+            {
+              companyId: snapshotCompanyId,
+              name: quickSaleInput.name,
+              identityKey: quickSaleInput.identityKey,
+              barcode: quickSaleInput.barcode,
+            },
+            { transaction },
+          );
+        }
+        if (alias.mappingStatus === 'LINKED' && alias.linkedProductId) {
+          throw Object.assign(
+            new Error(
+              `${alias.name} is mapped to registered product ${alias.linkedProductId}. Add that product through the regular product search.`,
+            ),
+            { status: 409 },
+          );
+        }
+        pricingAlias = alias;
+      }
+
+      const quickSalePricing = calculateQuickSalePricing(
+        quickSaleInput,
+        pricingAlias,
+      );
+      if (!createdItem) {
+        const taxSplit =
+          quickSalePricing.taxVerificationStatus === 'GST_VERIFIED'
+            ? splitStoredTax(
+                quickSalePricing.taxAmount,
+                quickSalePricing.taxPercentage,
+                gstSnapshot.taxTypeSnapshot,
+              )
+            : {
+                cgstAmount: null,
+                sgstAmount: null,
+                igstAmount: null,
+                cessAmount: null,
+              };
+        createdItem = await QuickSaleSaleItem.create(
+          {
+            saleId: id,
+            cartOrder: rawItem.cartOrder ?? null,
+            quickSaleAliasId: alias.id,
+            productNameSnapshot: quickSaleInput.name,
+            barcodeSnapshot: quickSaleInput.barcode,
+            mrp: quickSaleInput.mrp,
+            sellingPrice: quickSaleInput.sellingPrice,
+            quantity: quickSaleInput.quantity,
+            lineAmount: quickSalePricing.lineAmount,
+            discountAmount: 0,
+            netAmount: quickSalePricing.lineAmount,
+            gstVerificationStatus: quickSalePricing.taxVerificationStatus,
+            taxableAmount: quickSalePricing.taxableAmount,
+            taxPercentage: quickSalePricing.taxPercentage,
+            taxAmount: quickSalePricing.taxAmount,
+            ...taxSplit,
+            hsnCodeSnapshot:
+              quickSalePricing.taxVerificationStatus === 'GST_VERIFIED'
+                ? alias.verifiedHsnCode
+                : null,
+            priceTypeSnapshot: quickSalePricing.priceType,
+          },
+          { transaction },
+        );
+      }
+      lineItems.push({
+        item: rawItem,
+        createdItem,
+        pricing: quickSalePricing.pricing,
+        role: 'QUICK_SALE',
+      });
+    }
+
+    const removedQuickSaleIds = existingQuickSaleItems
+      .filter((item) => !retainedQuickSaleIds.has(Number(item.id)))
+      .map((item) => item.id);
+    if (removedQuickSaleIds.length > 0) {
+      await QuickSaleSaleItem.destroy({
+        where: { id: removedQuickSaleIds, saleId: id },
+        transaction,
+      });
+    }
+
     const totals = calculateInvoiceTotals(
       lineItems.map(({ pricing }) => pricing),
       global_discount_percentage,
       global_discount_amount,
       { roundToWholeRupee: !requireBatchPricing || appSettings?.roundOffInvoices !== false }
     );
-    const processedItems = lineItems.map(({ item, product, allocationProduct, normalizedQuantity, allocation }, index) => ({
-      saleId: id,
-      productId: product.id,
-      productName: item.productName || product.name,
-      quantity: allocation.quantity,
-      paidQuantity: allocation.paidQuantity,
-      freeQuantity: 0,
-      totalQuantity: allocation.quantity,
-      quantityUnit: normalizedQuantity.quantityUnit,
-      ...totals.items[index],
-      productBatchId: allocation.batch?.id || null,
-      mrp: allocation.batch?.mrp ?? item.mrp ?? product.MRP ?? null,
-      priceType: allocationProduct.sellingPriceType || null,
-      purchaseCost: Number(
-        allocation.batch?.inventoryUnitCost ??
-        product.unbatchedAverageCost ??
-        allocation.batch?.purchasePrice ??
-        product.purchasePrice ??
-        0
-      ),
-      batchNo: allocation.batch?.batchNumber || item.batchNumber || null,
-      serialNo: item.serialNumber || null,
-      expiryDate: item.expiryDate || null,
-      sku: item.sku || null,
-      hsncode: item.hsnCode || null,
-      ...splitStoredTax(
-        totals.items[index].taxAmount,
-        totals.items[index].taxPercentage,
-        gstSnapshot.taxTypeSnapshot
-      ),
-    }));
+    const paymentRoundOff = bill_type === 'B2C'
+      ? calculatePaymentRoundOff(
+          totals.totalAmount,
+          savedReturnCreditAmount,
+          savedLoyaltyRedemptionAmount,
+          appSettings?.paymentRoundOff !== false,
+        )
+      : 0;
+    if (
+      bill_type === 'B2C' &&
+      toCents(totals.totalAmount) <
+        toCents(savedReturnCreditAmount + savedLoyaltyRedemptionAmount)
+    ) {
+      throw Object.assign(
+        new Error('The edited invoice total cannot be lower than its saved return-credit and loyalty redemptions'),
+        { status: 409 },
+      );
+    }
+    const processedItems = lineItems.flatMap((entry, index) => {
+      if (entry.role === 'QUICK_SALE') return [];
+      const { item, product, allocationProduct, normalizedQuantity, allocation } =
+        entry;
+      return [{
+        saleId: id,
+        cartOrder: item.cartOrder ?? null,
+        productId: product.id,
+        productName: item.productName || product.name,
+        quantity: allocation.quantity,
+        paidQuantity: allocation.paidQuantity,
+        freeQuantity: 0,
+        totalQuantity: allocation.quantity,
+        quantityUnit: normalizedQuantity.quantityUnit,
+        ...totals.items[index],
+        productBatchId: allocation.batch?.id || null,
+        mrp: allocation.batch?.mrp ?? item.mrp ?? product.MRP ?? null,
+        priceType: allocationProduct.sellingPriceType || null,
+        purchaseCost: Number(
+          allocation.batch?.inventoryUnitCost ??
+          product.unbatchedAverageCost ??
+          allocation.batch?.purchasePrice ??
+          product.purchasePrice ??
+          0
+        ),
+        batchNo: allocation.batch?.batchNumber || item.batchNumber || null,
+        serialNo: item.serialNumber || null,
+        expiryDate: item.expiryDate || null,
+        sku: item.sku || null,
+        hsncode: item.hsnCode || null,
+        ...splitStoredTax(
+          totals.items[index].taxAmount,
+          totals.items[index].taxPercentage,
+          gstSnapshot.taxTypeSnapshot
+        ),
+      }];
+    });
 
     await SalesItem.bulkCreate(processedItems, { transaction });
+    const hasPendingQuickSaleItems = lineItems.some(
+      (entry) =>
+        entry.role === 'QUICK_SALE' &&
+        entry.createdItem.gstVerificationStatus === 'GST_PENDING',
+    );
+    for (let pricingIndex = 0; pricingIndex < lineItems.length; pricingIndex += 1) {
+      const entry = lineItems[pricingIndex];
+      if (entry.role !== 'QUICK_SALE') continue;
+      const { createdItem } = entry;
+      const pricedItem = totals.items[pricingIndex];
+      const isGstVerified =
+        createdItem.gstVerificationStatus === 'GST_VERIFIED';
+      await createdItem.update(
+        {
+          lineAmount: Number(
+            (Number(createdItem.sellingPrice) * Number(createdItem.quantity)).toFixed(2),
+          ),
+          discountAmount: Math.max(
+            0,
+            Number(
+              (
+                Number(createdItem.sellingPrice) * Number(createdItem.quantity) -
+                Number(pricedItem.netRate)
+              ).toFixed(2),
+            ),
+          ),
+          taxableAmount: isGstVerified ? Number(pricedItem.baseRate || 0) : null,
+          taxPercentage: isGstVerified
+            ? Number(pricedItem.taxPercentage)
+            : null,
+          taxAmount: isGstVerified ? Number(pricedItem.taxAmount || 0) : null,
+          ...(isGstVerified
+            ? splitStoredTax(
+                pricedItem.taxAmount,
+                pricedItem.taxPercentage,
+                gstSnapshot.taxTypeSnapshot,
+              )
+            : {
+                cgstAmount: null,
+                sgstAmount: null,
+                igstAmount: null,
+                cessAmount: null,
+              }),
+          netAmount: Number(pricedItem.netRate || 0),
+        },
+        { transaction },
+      );
+    }
 
     // 5️⃣ Update invoice
     await invoice.update(
@@ -2604,21 +3144,37 @@ const updateInvoiceById = async (req, res) => {
         tax: totals.tax,
         totalAmount: totals.totalAmount,
         roundOff: totals.roundOff,
-        returnCreditAmount: returnCreditAmount ?? invoice.returnCreditAmount,
+        taxDocumentType:
+          bill_type === 'B2B'
+            ? 'GST_TAX_INVOICE'
+            : hasPendingQuickSaleItems
+              ? 'SALES_RECEIPT_GST_PENDING'
+              : 'RETAIL_INVOICE',
+        returnCreditAmount: bill_type === 'B2C'
+          ? savedReturnCreditAmount
+          : invoice.returnCreditAmount,
         paymentStatus,
         po_number,
         eway_bill,
         bill_type,
         shiftId: nextShiftId,
-        ...(bill_type === 'B2C' && nextShiftId && {
-          paymentDetails: JSON.stringify(buildStoredPaymentDetails({
-            paymentDetails: Object.prototype.hasOwnProperty.call(req.body, 'paymentDetails')
-              ? paymentDetails
-              : invoice.paymentDetails,
-            paymentMethod,
-            totalAmount: totals.totalAmount,
-            returnCreditAmount: returnCreditAmount ?? invoice.returnCreditAmount,
-          })),
+        ...(bill_type === 'B2C' && {
+          paymentDetails: JSON.stringify({
+              ...buildStoredPaymentDetails({
+                paymentDetails: Object.prototype.hasOwnProperty.call(req.body, 'paymentDetails')
+                  ? paymentDetails
+                  : invoice.paymentDetails,
+                paymentMethod,
+                totalAmount: totals.totalAmount,
+                returnCreditAmount: savedReturnCreditAmount,
+                loyaltyRedemptionAmount: savedLoyaltyRedemptionAmount,
+                paymentRoundOff,
+                returnCredit: savedReturnCreditDetails,
+              }),
+              ...(savedLoyaltyPointsRedeemed > 0 && {
+                loyaltyPointsRedeemed: savedLoyaltyPointsRedeemed,
+              }),
+            }),
         }),
         saleDate,
       },
@@ -3038,30 +3594,68 @@ const getReturnableSaleByInvoiceNumber = async (req, res) => {
       });
     }
 
-    const returnRows = await SalesReturn.findAll({
-      where: { saleId: sale.id },
-      attributes: ['saleItemId', 'quantity'],
-    });
-    const quickSaleReturnRows = await QuickSaleReturn.findAll({
-      where: { saleId: sale.id },
-      attributes: ['quickSaleSaleItemId', 'quantity'],
+    const [returnRows, quickSaleReturnRows, redemption, issuedCredits] =
+      await Promise.all([
+        SalesReturn.findAll({
+          where: { saleId: sale.id },
+          attributes: [
+            'saleItemId',
+            'quantity',
+            'returnedAmount',
+            'grossReturnedAmount',
+            'returnCreditRestoredAmount',
+            'loyaltyRedemptionRestoredAmount',
+            'loyaltyPointsRestored',
+          ],
+        }),
+        QuickSaleReturn.findAll({
+          where: { saleId: sale.id },
+          attributes: [
+            'quickSaleSaleItemId',
+            'quantity',
+            'returnedAmount',
+            'grossReturnedAmount',
+            'returnCreditRestoredAmount',
+            'loyaltyRedemptionRestoredAmount',
+            'loyaltyPointsRestored',
+          ],
+        }),
+        LoyaltyRedemption.findOne({
+          where: { saleId: sale.id },
+          attributes: ['id', 'pointsRedeemed', 'pointsReversed', 'rewardValue'],
+        }),
+        SalesReturnCredit.findAll({
+          where: { saleId: sale.id },
+          attributes: ['totalAmount'],
+        }),
+      ]);
+    const returnAllocations = buildSaleReturnAllocations({
+      sale,
+      saleItems: sale.SalesItems || [],
+      quickSaleItems: sale.QuickSaleItems || [],
+      loyaltyRedemption: redemption,
     });
     const returnedByItem = new Map();
     for (const row of returnRows) {
       const itemId = Number(row.saleItemId);
-      returnedByItem.set(
-        itemId,
-        Number(returnedByItem.get(itemId) || 0) + Number(row.quantity || 0)
-      );
+      const rows = returnedByItem.get(itemId) || [];
+      rows.push(row);
+      returnedByItem.set(itemId, rows);
     }
     const returnedByQuickSaleItem = new Map();
     for (const row of quickSaleReturnRows) {
       const itemId = Number(row.quickSaleSaleItemId);
-      returnedByQuickSaleItem.set(
-        itemId,
-        Number(returnedByQuickSaleItem.get(itemId) || 0) + Number(row.quantity || 0),
-      );
+      const rows = returnedByQuickSaleItem.get(itemId) || [];
+      rows.push(row);
+      returnedByQuickSaleItem.set(itemId, rows);
     }
+    const paymentBreakdown = buildSalePaymentBreakdown(sale, redemption);
+    const previouslyCreditedAmount = fromCents(
+      issuedCredits.reduce(
+        (total, credit) => total + toCents(credit.totalAmount),
+        0,
+      ),
+    );
 
     return res.status(200).json({
       success: true,
@@ -3070,6 +3664,16 @@ const getReturnableSaleByInvoiceNumber = async (req, res) => {
         invoiceNumber: sale.invoiceNumber,
         saleDate: sale.saleDate,
         totalAmount: Number(sale.totalAmount || 0),
+        ...paymentBreakdown,
+        paymentBreakdown,
+        previouslyCreditedAmount,
+        remainingReturnableAmount: fromCents(
+          Math.max(
+            0,
+            toCents(paymentBreakdown.finalPayableAmount) -
+              toCents(previouslyCreditedAmount),
+          ),
+        ),
         billType: sale.bill_type,
         customer: sale.Customer
           ? {
@@ -3079,13 +3683,35 @@ const getReturnableSaleByInvoiceNumber = async (req, res) => {
           : null,
         items: [
           ...(sale.SalesItems || []).map((item) => ({
-          ...item.toJSON(),
-          itemType: 'PRODUCT',
-          returnedQuantity: Number(returnedByItem.get(Number(item.id)) || 0),
-          remainingReturnableQuantity: getRemainingReturnableQuantity(
-            item.quantity,
-            returnedByItem.get(Number(item.id)) || 0
-          ),
+            ...item.toJSON(),
+            itemType: 'PRODUCT',
+            returnedQuantity: (returnedByItem.get(Number(item.id)) || [])
+              .reduce((total, row) => total + Number(row.quantity || 0), 0),
+            remainingReturnableQuantity: getRemainingReturnableQuantity(
+              item.quantity,
+              (returnedByItem.get(Number(item.id)) || [])
+                .reduce((total, row) => total + Number(row.quantity || 0), 0),
+            ),
+            returnAllocation: (() => {
+              const rows = returnedByItem.get(Number(item.id)) || [];
+              const remainingQuantity = getRemainingReturnableQuantity(
+                item.quantity,
+                rows.reduce((total, row) => total + Number(row.quantity || 0), 0),
+              );
+              const allocation = calculateReturnAllocation({
+                lineAllocation: returnAllocations.get(`product:${Number(item.id)}`),
+                quantity: remainingQuantity,
+                previousReturns: rows,
+              });
+              return {
+                remainingGrossAmount: allocation.grossReturnedAmount,
+                remainingReturnCreditAmount:
+                  allocation.returnCreditRestoredAmount,
+                remainingLoyaltyRedemptionAmount:
+                  allocation.loyaltyRedemptionRestoredAmount,
+                remainingReturnAmount: allocation.returnedAmount,
+              };
+            })(),
           })),
           ...(sale.QuickSaleItems || []).map((item) => ({
             ...item.toJSON(),
@@ -3095,11 +3721,33 @@ const getReturnableSaleByInvoiceNumber = async (req, res) => {
             productId: null,
             productName: item.productNameSnapshot,
             quantityUnit: 'PCS',
-            returnedQuantity: Number(returnedByQuickSaleItem.get(Number(item.id)) || 0),
+            returnedQuantity: (returnedByQuickSaleItem.get(Number(item.id)) || [])
+              .reduce((total, row) => total + Number(row.quantity || 0), 0),
             remainingReturnableQuantity: getRemainingReturnableQuantity(
               item.quantity,
-              returnedByQuickSaleItem.get(Number(item.id)) || 0,
+              (returnedByQuickSaleItem.get(Number(item.id)) || [])
+                .reduce((total, row) => total + Number(row.quantity || 0), 0),
             ),
+            returnAllocation: (() => {
+              const rows = returnedByQuickSaleItem.get(Number(item.id)) || [];
+              const remainingQuantity = getRemainingReturnableQuantity(
+                item.quantity,
+                rows.reduce((total, row) => total + Number(row.quantity || 0), 0),
+              );
+              const allocation = calculateReturnAllocation({
+                lineAllocation: returnAllocations.get(`quick:${Number(item.id)}`),
+                quantity: remainingQuantity,
+                previousReturns: rows,
+              });
+              return {
+                remainingGrossAmount: allocation.grossReturnedAmount,
+                remainingReturnCreditAmount:
+                  allocation.returnCreditRestoredAmount,
+                remainingLoyaltyRedemptionAmount:
+                  allocation.loyaltyRedemptionRestoredAmount,
+                remainingReturnAmount: allocation.returnedAmount,
+              };
+            })(),
           })),
         ],
       },
@@ -3174,6 +3822,31 @@ const getSalesReturnCreditReceipt = async (credit, transaction) => {
   const quickSaleItemsById = new Map(
     quickSaleItems.map((item) => [Number(item.id), item])
   );
+  const allReturnRows = [...returnRows, ...quickSaleReturnRows];
+  const totalGrossReturnedAmount = fromCents(
+    allReturnRows.reduce(
+      (total, row) =>
+        total + toCents(row.grossReturnedAmount ?? row.returnedAmount ?? 0),
+      0,
+    ),
+  );
+  const totalReturnCreditRestoredAmount = fromCents(
+    allReturnRows.reduce(
+      (total, row) => total + toCents(row.returnCreditRestoredAmount || 0),
+      0,
+    ),
+  );
+  const totalLoyaltyRedemptionRestoredAmount = fromCents(
+    allReturnRows.reduce(
+      (total, row) =>
+        total + toCents(row.loyaltyRedemptionRestoredAmount || 0),
+      0,
+    ),
+  );
+  const totalLoyaltyPointsRestored = allReturnRows.reduce(
+    (total, row) => total + Number(row.loyaltyPointsRestored || 0),
+    0,
+  );
 
   return {
     id: credit.id,
@@ -3182,6 +3855,11 @@ const getSalesReturnCreditReceipt = async (credit, transaction) => {
     saleDate: sale?.saleDate || null,
     totalAmount: Number(credit.totalAmount),
     remainingAmount: Number(credit.remainingAmount),
+    grossReturnedAmount: totalGrossReturnedAmount,
+    returnCreditRestoredAmount: totalReturnCreditRestoredAmount,
+    loyaltyRedemptionRestoredAmount:
+      totalLoyaltyRedemptionRestoredAmount,
+    loyaltyPointsRestored: totalLoyaltyPointsRestored,
     reason: credit.reason || '',
     createdAt: credit.createdAt,
     items: [
@@ -3197,6 +3875,14 @@ const getSalesReturnCreditReceipt = async (credit, transaction) => {
           quantity: Number(row.quantity),
           quantityUnit: row.quantityUnit,
           returnedAmount: Number(row.returnedAmount || 0),
+          grossReturnedAmount: Number(
+            row.grossReturnedAmount ?? row.returnedAmount ?? 0,
+          ),
+          returnCreditRestoredAmount:
+            Number(row.returnCreditRestoredAmount || 0),
+          loyaltyRedemptionRestoredAmount:
+            Number(row.loyaltyRedemptionRestoredAmount || 0),
+          loyaltyPointsRestored: Number(row.loyaltyPointsRestored || 0),
         };
       }),
       ...quickSaleReturnRows.map((row) => {
@@ -3211,6 +3897,14 @@ const getSalesReturnCreditReceipt = async (credit, transaction) => {
           quantity: Number(row.quantity),
           quantityUnit: 'PCS',
           returnedAmount: Number(row.returnedAmount || 0),
+          grossReturnedAmount: Number(
+            row.grossReturnedAmount ?? row.returnedAmount ?? 0,
+          ),
+          returnCreditRestoredAmount:
+            Number(row.returnCreditRestoredAmount || 0),
+          loyaltyRedemptionRestoredAmount:
+            Number(row.loyaltyRedemptionRestoredAmount || 0),
+          loyaltyPointsRestored: Number(row.loyaltyPointsRestored || 0),
         };
       }),
     ],
@@ -3309,9 +4003,122 @@ const createSalesReturnCredit = async (req, res) => {
       return res.status(200).json({ success: true, data: receipt, replayed: true });
     }
 
+    const [saleItemsForAllocation, quickSaleItemsForAllocation, loyaltyRedemption] =
+      await Promise.all([
+        SalesItem.findAll({
+          where: { saleId: sale.id },
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        }),
+        QuickSaleSaleItem.findAll({
+          where: { saleId: sale.id },
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        }),
+        LoyaltyRedemption.findOne({
+          where: { saleId: sale.id },
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        }),
+      ]);
+    const returnAllocations = buildSaleReturnAllocations({
+      sale,
+      saleItems: saleItemsForAllocation,
+      quickSaleItems: quickSaleItemsForAllocation,
+      loyaltyRedemption,
+    });
+    const redeemedReturnCreditAmount = Math.max(
+      0,
+      Number(sale.returnCreditAmount || 0),
+    );
+    let originalReturnCredit = null;
+    if (redeemedReturnCreditAmount > 0) {
+      const creditRedemption = await SalesReturnCreditRedemption.findOne({
+        where: { saleId: sale.id },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (
+        !creditRedemption ||
+        Math.abs(Number(creditRedemption.amount) - redeemedReturnCreditAmount) > 0.001
+      ) {
+        throw Object.assign(
+          new Error('Original return-credit redemption could not be verified; no return was processed'),
+          { status: 409 },
+        );
+      }
+      originalReturnCredit = await SalesReturnCredit.findByPk(
+        creditRedemption.creditId,
+        {
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        },
+      );
+      if (!originalReturnCredit) {
+        throw Object.assign(
+          new Error('Original return-credit balance could not be found; no return was processed'),
+          { status: 409 },
+        );
+      }
+    }
+    const savedPaymentBreakdown = buildSalePaymentBreakdown(
+      sale,
+      loyaltyRedemption,
+    );
+    if (
+      savedPaymentBreakdown.loyaltyRedemptionAmount > 0 &&
+      (
+        !loyaltyRedemption ||
+        !Number.isFinite(Number(loyaltyRedemption.pointsRedeemed)) ||
+        Number(loyaltyRedemption.pointsRedeemed) <= 0
+      )
+    ) {
+      throw Object.assign(
+        new Error('Original loyalty redemption could not be verified; no return was processed'),
+        { status: 409 },
+      );
+    }
+    const [priorProductReturns, priorQuickSaleReturns] = await Promise.all([
+      SalesReturn.findAll({
+        where: { saleId: sale.id },
+        attributes: ['returnCreditRestoredAmount'],
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      }),
+      QuickSaleReturn.findAll({
+        where: { saleId: sale.id },
+        attributes: ['returnCreditRestoredAmount'],
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      }),
+    ]);
+    const previouslyRestoredReturnCreditCents = [
+      ...priorProductReturns,
+      ...priorQuickSaleReturns,
+    ].reduce(
+      (total, row) =>
+        total + Math.max(0, toCents(row.returnCreditRestoredAmount || 0)),
+      0,
+    );
+    const previousIssuedCredits = await SalesReturnCredit.findAll({
+      where: { saleId: sale.id },
+      attributes: ['totalAmount'],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    const previouslyIssuedCreditCents = previousIssuedCredits.reduce(
+      (total, credit) => total + Math.max(0, toCents(credit.totalAmount)),
+      0,
+    );
+    const availableTenderRefundCents = Math.max(
+      0,
+      toCents(savedPaymentBreakdown.finalPayableAmount) -
+        previouslyIssuedCreditCents,
+    );
+
     const reasonText = reason || null;
     const returnLines = [];
-    const pendingProductReturns = new Map();
+    const pendingReturnsByItem = new Map();
     for (const requestItem of normalizedItems) {
       if (requestItem.quickSaleItemId != null) {
         const saleItem = await QuickSaleSaleItem.findOne({
@@ -3337,11 +4144,24 @@ const createSalesReturnCredit = async (req, res) => {
         }
         const previousReturns = await QuickSaleReturn.findAll({
           where: { quickSaleSaleItemId: saleItem.id },
-          attributes: ['quantity', 'returnedAmount'],
+          attributes: [
+            'quantity',
+            'returnedAmount',
+            'grossReturnedAmount',
+            'returnCreditRestoredAmount',
+            'loyaltyRedemptionRestoredAmount',
+            'loyaltyPointsRestored',
+          ],
           transaction,
           lock: transaction.LOCK.UPDATE,
         });
+        const allocationKey = `quick:${Number(saleItem.id)}`;
+        const pendingReturns = pendingReturnsByItem.get(allocationKey) || [];
+        const previousAndPendingReturns = [...previousReturns, ...pendingReturns];
         const previouslyReturned = previousReturns.reduce(
+          (total, returnedItem) => total + Number(returnedItem.quantity || 0),
+          0,
+        ) + pendingReturns.reduce(
           (total, returnedItem) => total + Number(returnedItem.quantity || 0),
           0,
         );
@@ -3354,18 +4174,24 @@ const createSalesReturnCredit = async (req, res) => {
           previouslyReturned,
           quantity,
         );
-        const previouslyCredited = previousReturns.reduce(
-          (total, returnedItem) => total + Number(returnedItem.returnedAmount || 0),
-          0,
-        );
-        const returnedAmount = calculateReturnCreditAmount(
-          {
-            quantity: Number(saleItem.quantity),
-            netRate: Number(saleItem.netAmount),
-          },
+        const returnAllocation = calculateReturnAllocation({
+          lineAllocation: returnAllocations.get(allocationKey),
           quantity,
-          previouslyCredited,
-        );
+          previousReturns: previousAndPendingReturns,
+        });
+        const returnedAmount = returnAllocation.returnedAmount;
+        pendingReturnsByItem.set(allocationKey, [
+          ...pendingReturns,
+          {
+            quantity,
+            returnedAmount,
+            grossReturnedAmount: returnAllocation.grossReturnedAmount,
+            returnCreditRestoredAmount:
+              returnAllocation.returnCreditRestoredAmount,
+            loyaltyRedemptionRestoredAmount:
+              returnAllocation.loyaltyRedemptionRestoredAmount,
+          },
+        ]);
         returnLines.push({
           itemType: 'QUICK_SALE',
           saleItem,
@@ -3373,6 +4199,7 @@ const createSalesReturnCredit = async (req, res) => {
           remainingReturnable,
           remainingAfterReturn,
           returnedAmount,
+          returnAllocation,
         });
         continue;
       }
@@ -3403,8 +4230,9 @@ const createSalesReturnCredit = async (req, res) => {
           status: 400,
         });
       }
+      let originalBatch = null;
       if (saleItem.productBatchId) {
-        const originalBatch = await ProductBatch.findByPk(saleItem.productBatchId, {
+        originalBatch = await ProductBatch.findByPk(saleItem.productBatchId, {
           transaction,
           lock: transaction.LOCK.UPDATE,
         });
@@ -3429,62 +4257,120 @@ const createSalesReturnCredit = async (req, res) => {
       );
       const previousReturns = await SalesReturn.findAll({
         where: { saleItemId: saleItem.id },
-        attributes: ['quantity', 'returnedAmount'],
+        attributes: [
+          'quantity',
+          'returnedAmount',
+          'grossReturnedAmount',
+          'returnCreditRestoredAmount',
+          'loyaltyRedemptionRestoredAmount',
+          'loyaltyPointsRestored',
+        ],
         transaction,
         lock: transaction.LOCK.UPDATE,
       });
+      const allocationKey = `product:${Number(saleItem.id)}`;
+      const pendingReturns = pendingReturnsByItem.get(allocationKey) || [];
+      const previousAndPendingReturns = [...previousReturns, ...pendingReturns];
       const previouslyReturned = previousReturns.reduce(
         (total, returnedItem) => total + Number(returnedItem.quantity || 0),
         0
+      ) + pendingReturns.reduce(
+        (total, returnedItem) => total + Number(returnedItem.quantity || 0),
+        0,
       );
-      const previouslyCredited = previousReturns.reduce(
-        (total, returnedItem) => total + Number(returnedItem.returnedAmount || 0),
-        0
-      );
-      const pending = pendingProductReturns.get(Number(saleItem.id)) || {
-        quantity: 0,
-        amount: 0,
-      };
-      const priorQuantity = previouslyReturned + pending.quantity;
-      const priorAmount = previouslyCredited + pending.amount;
       const remainingReturnable = getRemainingReturnableQuantity(
         saleItem.quantity,
-        priorQuantity
+        previouslyReturned
       );
       const remainingAfterReturn = validateReturnQuantity(
         Number(saleItem.quantity),
-        priorQuantity,
+        previouslyReturned,
         normalizedQuantity.quantity
       );
-      const returnedAmount = calculateReturnCreditAmount(
-        saleItem,
-        normalizedQuantity.quantity,
-        priorAmount
-      );
-      pendingProductReturns.set(Number(saleItem.id), {
-        quantity: pending.quantity + normalizedQuantity.quantity,
-        amount: pending.amount + returnedAmount,
+      const returnAllocation = calculateReturnAllocation({
+        lineAllocation: returnAllocations.get(allocationKey),
+        quantity: normalizedQuantity.quantity,
+        previousReturns: previousAndPendingReturns,
       });
+      const returnedAmount = returnAllocation.returnedAmount;
+      pendingReturnsByItem.set(allocationKey, [
+        ...pendingReturns,
+        {
+          quantity: normalizedQuantity.quantity,
+          returnedAmount,
+          grossReturnedAmount: returnAllocation.grossReturnedAmount,
+          returnCreditRestoredAmount:
+            returnAllocation.returnCreditRestoredAmount,
+          loyaltyRedemptionRestoredAmount:
+            returnAllocation.loyaltyRedemptionRestoredAmount,
+        },
+      ]);
       returnLines.push({
         itemType: 'PRODUCT',
         saleItem,
         product,
+        originalBatch,
         normalizedQuantity,
         returnCondition: requestItem.returnCondition || 'GOOD',
         remainingReturnable,
         remainingAfterReturn,
         returnedAmount,
+        returnAllocation,
       });
     }
 
-    const totalAmount = Math.round(
-      (returnLines.reduce((total, line) => total + line.returnedAmount, 0) +
-        Number.EPSILON) * 100
-    ) / 100;
-    if (totalAmount <= 0) {
+    capReturnLineAmounts(returnLines, availableTenderRefundCents);
+    const totalAmountCents = returnLines.reduce(
+      (total, line) => total + line.returnAllocation.returnedAmountCents,
+      0,
+    );
+    const totalReturnCreditRestoredCents = returnLines.reduce(
+      (total, line) => total + line.returnAllocation.returnCreditCents,
+      0,
+    );
+    const totalLoyaltyRestoredCents = returnLines.reduce(
+      (total, line) => total + line.returnAllocation.loyaltyCents,
+      0,
+    );
+    const totalGrossReturnedCents = returnLines.reduce(
+      (total, line) => total + line.returnAllocation.grossCents,
+      0,
+    );
+    const totalAmount = fromCents(totalAmountCents);
+    if (
+      totalGrossReturnedCents <= 0 ||
+      totalReturnCreditRestoredCents + totalLoyaltyRestoredCents >
+        totalGrossReturnedCents
+    ) {
       throw Object.assign(new Error('Selected items do not have a refundable amount'), {
         status: 400,
       });
+    }
+    if (
+      totalReturnCreditRestoredCents >
+      Math.max(
+        0,
+        toCents(redeemedReturnCreditAmount) -
+          previouslyRestoredReturnCreditCents,
+      )
+    ) {
+      throw Object.assign(
+        new Error('Return-credit restoration exceeds the amount redeemed on this invoice'),
+        { status: 409 },
+      );
+    }
+    if (originalReturnCredit && totalReturnCreditRestoredCents > 0) {
+      const currentBalanceCents = toCents(originalReturnCredit.remainingAmount);
+      const nextBalanceCents = currentBalanceCents + totalReturnCreditRestoredCents;
+      if (nextBalanceCents > toCents(originalReturnCredit.totalAmount)) {
+        throw Object.assign(
+          new Error('Original return-credit balance cannot be restored safely'),
+          { status: 409 },
+        );
+      }
+      await originalReturnCredit.update({
+        remainingAmount: fromCents(nextBalanceCents),
+      }, { transaction });
     }
 
     const credit = await SalesReturnCredit.create(
@@ -3509,6 +4395,12 @@ const createSalesReturnCredit = async (req, res) => {
             returnCreditId: credit.id,
             quantity: line.normalizedQuantity.quantity,
             returnedAmount: line.returnedAmount,
+            grossReturnedAmount: line.returnAllocation.grossReturnedAmount,
+            returnCreditRestoredAmount:
+              line.returnAllocation.returnCreditRestoredAmount,
+            loyaltyRedemptionRestoredAmount:
+              line.returnAllocation.loyaltyRedemptionRestoredAmount,
+            loyaltyPointsRestored: 0,
             idempotencyKey: `return-credit-${credit.id}-quick-sale-${index}`,
             reason: reasonText,
           },
@@ -3523,7 +4415,13 @@ const createSalesReturnCredit = async (req, res) => {
         continue;
       }
 
-      const { saleItem, product, normalizedQuantity, returnCondition } = line;
+      const {
+        saleItem,
+        product,
+        originalBatch,
+        normalizedQuantity,
+        returnCondition,
+      } = line;
       const returnRecord = await SalesReturn.create(
         {
           saleId: sale.id,
@@ -3535,6 +4433,12 @@ const createSalesReturnCredit = async (req, res) => {
           quantityUnit: normalizedQuantity.quantityUnit,
           returnCondition,
           returnedAmount: line.returnedAmount,
+          grossReturnedAmount: line.returnAllocation.grossReturnedAmount,
+          returnCreditRestoredAmount:
+            line.returnAllocation.returnCreditRestoredAmount,
+          loyaltyRedemptionRestoredAmount:
+            line.returnAllocation.loyaltyRedemptionRestoredAmount,
+          loyaltyPointsRestored: 0,
           idempotencyKey: `return-credit-${credit.id}-${index}`,
           reason: reasonText,
         },
@@ -3567,6 +4471,17 @@ const createSalesReturnCredit = async (req, res) => {
             transaction,
           });
         }
+      } else if (originalBatch) {
+        const stockField = conditionStockField(returnCondition);
+        await originalBatch.update(
+          {
+            [stockField]: nextConditionQuantity(
+              originalBatch[stockField],
+              normalizedQuantity.quantity
+            ),
+          },
+          { transaction }
+        );
       }
       await StockMovement.create(
         {
@@ -3730,8 +4645,9 @@ const createSalesReturn = async (req, res) => {
       },
       product
     );
+    let originalBatch = null;
     if (saleItem.productBatchId) {
-      const originalBatch = await ProductBatch.findByPk(saleItem.productBatchId, {
+      originalBatch = await ProductBatch.findByPk(saleItem.productBatchId, {
         transaction,
         lock: transaction.LOCK.UPDATE,
       });
@@ -3816,6 +4732,17 @@ const createSalesReturn = async (req, res) => {
           transaction,
         });
       }
+    } else if (originalBatch) {
+      const stockField = conditionStockField(returnCondition);
+      await originalBatch.update(
+        {
+          [stockField]: nextConditionQuantity(
+            originalBatch[stockField],
+            normalizedQuantity.quantity
+          ),
+        },
+        { transaction }
+      );
     }
     await StockMovement.create(
       {

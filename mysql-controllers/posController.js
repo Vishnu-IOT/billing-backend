@@ -390,16 +390,31 @@ const getShiftDetails = async (req, res) => {
 // Hold a cart in POS
 const holdCart = async (req, res) => {
   try {
-    const { customerName, customerPhone, cartData, totalAmount, note, userId } = req.body;
+    const {
+      customerName,
+      customerPhone,
+      cartData,
+      totalAmount,
+      note,
+      userId,
+    } = req.body;
+    const authenticatedUser = req.loyaltyUser;
 
     if (!cartData) {
       return res.status(400).json({ message: 'Cart data is required to hold bill' });
+    }
+    if (
+      userId != null &&
+      Number(userId) !== Number(authenticatedUser.id)
+    ) {
+      return res.status(403).json({ message: 'Held bills can only be created for the authenticated cashier' });
     }
 
     const holdNumber = `HOLD-${Date.now().toString().slice(-6)}`;
     const record = await HoldBill.create({
       holdNumber,
-      userId,
+      userId: authenticatedUser.id,
+      companyId: authenticatedUser.companyId,
       customerName: customerName || 'Walk-in Customer',
       customerPhone: customerPhone || '',
       cartData: typeof cartData === 'string' ? cartData : JSON.stringify(cartData),
@@ -422,7 +437,10 @@ const holdCart = async (req, res) => {
 const getHoldCarts = async (req, res) => {
   try {
     const records = await HoldBill.findAll({
-      where: { status: 'HELD' },
+      where: {
+        status: 'HELD',
+        companyId: req.loyaltyUser.companyId,
+      },
       order: [['createdAt', 'DESC']],
     });
 
@@ -449,7 +467,12 @@ const getHoldCarts = async (req, res) => {
 const resumeHoldCart = async (req, res) => {
   try {
     const { id } = req.params;
-    const record = await HoldBill.findByPk(id);
+    const record = await HoldBill.findOne({
+      where: {
+        id,
+        companyId: req.loyaltyUser.companyId,
+      },
+    });
 
     if (!record) {
       return res.status(404).json({ message: 'Held cart not found' });
@@ -479,7 +502,12 @@ const resumeHoldCart = async (req, res) => {
 const cancelHoldCart = async (req, res) => {
   try {
     const { id } = req.params;
-    const record = await HoldBill.findByPk(id);
+    const record = await HoldBill.findOne({
+      where: {
+        id,
+        companyId: req.loyaltyUser.companyId,
+      },
+    });
 
     if (!record) {
       return res.status(404).json({ message: 'Held cart not found' });

@@ -5,6 +5,8 @@ const User = require('../mysql-models/Users');
 const Company = require('../mysql-models/Company');
 const { resolveUserAccess } = require('../rbac/resolvePermissions');
 
+const DUMMY_PASSWORD_HASH = '$2b$10$YEU48WdY1Ms3CD3VagrHOeNf4txBptt4MQqct9BHiuOnAmFxD4.gi';
+
 const userWithAccess = async (user) => {
   const { role, permissions } = await resolveUserAccess(user);
   if (!role) return null;
@@ -35,6 +37,7 @@ const login = async (req, res) => {
     // 2. Find user by email
     const user = await User.findOne({ where: { email } });
     if (!user) {
+      await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
       return res
         .status(401)
         .json({ success: false, message: 'Invalid credentials' });
@@ -66,11 +69,17 @@ const login = async (req, res) => {
       });
     }
 
+    try {
+      await user.update({ last_login_at: new Date() });
+    } catch (error) {
+      console.error('Failed to update last login timestamp:', error);
+    }
+
     // 4. Generate JWT token
     const token = jwt.sign(
       { id: user.id, email: user.email }, // payload
       process.env.JWT_SECRET, // secret key
-      { expiresIn: '1d' } // options
+      { algorithm: 'HS256', expiresIn: process.env.JWT_EXPIRES_IN || '1d' } // options
     );
 
     // 5. Send response

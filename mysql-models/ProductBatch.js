@@ -57,6 +57,24 @@ const ProductBatch = sequelize.define(
         return value === null || value === undefined ? value : Number(value);
       },
     },
+    damagedQuantity: {
+      type: DataTypes.DECIMAL(15, 3),
+      allowNull: false,
+      defaultValue: 0,
+      get() {
+        const value = this.getDataValue('damagedQuantity');
+        return value === null || value === undefined ? value : Number(value);
+      },
+    },
+    expiredQuantity: {
+      type: DataTypes.DECIMAL(15, 3),
+      allowNull: false,
+      defaultValue: 0,
+      get() {
+        const value = this.getDataValue('expiredQuantity');
+        return value === null || value === undefined ? value : Number(value);
+      },
+    },
     mrp: {
       type: DataTypes.DECIMAL(12, 2),
       defaultValue: 0.00,

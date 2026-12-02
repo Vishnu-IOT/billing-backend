@@ -96,6 +96,22 @@ const matchesPath = (pathname, prefix) =>
 const accessForRequest = (req) => {
   const pathname = req.originalUrl.split('?')[0];
 
+  if (matchesPath(pathname, '/api/qz')) {
+    if (
+      (pathname === '/api/qz/signing-config' && req.method === 'GET') ||
+      (pathname === '/api/qz/sign' && req.method === 'POST')
+    ) {
+      return {
+        anyOf: [
+          'products.catalog.view',
+          'pos.billing.access',
+          'quick-sales.aliases.map',
+        ],
+      };
+    }
+    return null;
+  }
+
   if (matchesPath(pathname, '/api/purchase-returns')) {
     const action = pathAction(pathname, req.method);
     if (!action) return null;
@@ -263,12 +279,21 @@ const accessForRequest = (req) => {
   }
   if (
     (module === 'customers' && req.method === 'GET' &&
-      /^\/api\/customers\/(get-customer|get-cusotmer)$/i.test(pathname)) ||
+      /^\/api\/customers\/(get-customer|get-cusotmer|search-by-phone)$/i.test(pathname)) ||
     (module === 'categories' && req.method === 'GET' && action === 'view') ||
     (module === 'brands' && req.method === 'GET' && action === 'view')
   ) {
     const standardPermission = accessKey(module, pageForRequest(pathname, module, action), action);
     return { anyOf: [standardPermission, 'pos.billing.access'] };
+  }
+  if (
+    module === 'products' &&
+    req.method === 'POST' &&
+    pathname === '/api/products/barcode/generate'
+  ) {
+    return {
+      anyOf: ['products.catalog.create', 'products.catalog.edit'],
+    };
   }
   if (module === 'offers' && req.method === 'GET' && /\/preview(?:\/|$)/i.test(pathname)) {
     return { anyOf: ['offers.promotions.view', 'pos.billing.access'] };

@@ -206,6 +206,20 @@ test('subtracts loyalty redemption from fallback physical tender and keeps it as
   assert.equal(details.loyaltyRedemptionAmount, 20);
 });
 
+test('stores payment round-off as metadata and calculates the rounded tender due', () => {
+  const details = buildStoredPaymentDetails({
+    paymentDetails: null,
+    paymentMethod: 'Cash',
+    totalAmount: 1000,
+    returnCreditAmount: 332.97,
+    paymentRoundOff: -0.03,
+  });
+
+  assert.equal(details.cash, 667);
+  assert.equal(details.other, 0);
+  assert.equal(details.paymentRoundOff, -0.03);
+});
+
 test('recalculates a loyalty-discounted POS sale without selecting a nonexistent sales column', async () => {
   sales = [{
     id: 1,

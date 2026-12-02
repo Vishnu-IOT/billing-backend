@@ -27,6 +27,41 @@ function batchExpiryDate(batch) {
     : String(expiryDate || '').slice(0, 10);
 }
 
+const getFifoPaidBatchIds = async ({
+  productId,
+  paidQuantity,
+  useProductStockOnly = false,
+  requireBatchStock = false,
+  companyId,
+  transaction,
+}) => {
+  if (useProductStockOnly) return [];
+  const candidates = await ProductBatch.findAll({
+    where: {
+      productId,
+      availableQuantity: { [Op.gt]: 0 },
+      ...(requireBatchStock ? { companyId: Number(companyId) } : {}),
+    },
+    order: [['createdAt', 'ASC'], ['id', 'ASC']],
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+  const today = new Date().toISOString().slice(0, 10);
+  let remaining = round3(Number(paidQuantity));
+  const selectedIds = [];
+  for (const batch of candidates) {
+    const expiryDate = batchExpiryDate(batch);
+    if (expiryDate && expiryDate < today) continue;
+    if (remaining <= 0) break;
+    const quantity = round3(Math.min(Number(batch.availableQuantity || 0), remaining));
+    if (quantity > 0) {
+      selectedIds.push(Number(batch.id));
+      remaining = round3(remaining - quantity);
+    }
+  }
+  return remaining > 0.001 ? [] : selectedIds;
+};
+
 const receivePurchaseBatch = async ({
   product,
   batchNumber,
@@ -334,6 +369,7 @@ const restoreBatchStock = async ({ batchId, quantity, transaction }) => {
 
 module.exports = {
   allocateBatchStock,
+  getFifoPaidBatchIds,
   receivePurchaseBatch,
   restoreBatchStock,
 };

@@ -13,6 +13,8 @@ const {
   getProducts,
   getProductById,
   lookupProductByBarcode,
+  ensureProductBarcode,
+  generateProductBarcodeCandidate,
   createProduct,
   updateProduct,
   deleteProduct,
@@ -28,6 +30,8 @@ router.post('/add-Products', createProduct);
 router.get('/get-Products', getProducts);
 router.get('/get-Products/:id', getProductById);
 router.get('/lookup-barcode', authenticateLoyaltyUser, lookupProductByBarcode);
+router.post('/barcode/generate', authenticateLoyaltyUser, generateProductBarcodeCandidate);
+router.put('/barcode/:id', authenticateLoyaltyUser, ensureProductBarcode);
 router.delete('/delete-Products/:id', deleteProduct);
 router.post('/update-Products/:id', updateProduct);
 router.post('/updatebulk-Products', updateStockBulk);

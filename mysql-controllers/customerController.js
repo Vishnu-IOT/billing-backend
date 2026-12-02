@@ -1,3 +1,4 @@
+const { Op } = require('sequelize');
 const Customer = require('../mysql-models/Customer');
 
 // @desc    Get all customers
@@ -6,7 +7,7 @@ const getCustomers = async (req, res) => {
   try {
     const customers = await Customer.findAll({
       where: { companyId: req.user.companyId },
-      attributes: ['id', 'name', 'phone', 'loyalty_points'],
+      attributes: ['id', 'companyId', 'name', 'phone', 'loyalty_points'],
     });
 
     return res.status(200).json({
@@ -34,6 +35,67 @@ const getCustomerById = async (req, res) => {
     return res.status(200).json(customer);
   } catch (error) {
     return res.status(500).json({ message: error.message });
+  }
+};
+
+const getCustomerByPhone = async (req, res) => {
+  try {
+    const phone = String(req.query.phone || '').trim();
+    if (!/^\d{10}$/.test(phone)) {
+      return res.status(400).json({ success: false, message: 'A valid 10-digit phone number is required' });
+    }
+
+    const customer = await Customer.findOne({
+      where: { phone, companyId: req.user.companyId },
+      attributes: ['id', 'companyId', 'name', 'phone', 'loyalty_points'],
+    });
+
+    return res.status(200).json({ success: true, data: customer });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+const searchCustomersByPhonePrefix = async (req, res) => {
+  try {
+    const companyId = req.user?.companyId;
+    if (companyId == null) {
+      return res.status(403).json({
+        success: false,
+        message: 'An authenticated company is required to search customers',
+      });
+    }
+    const prefix = String(req.query.prefix || '').replace(/\D/g, '');
+    if (!prefix) {
+      return res.status(200).json({ success: true, data: [] });
+    }
+    if (prefix.length > 10) {
+      return res.status(400).json({
+        success: false,
+        message: 'Phone search prefix cannot exceed 10 digits',
+      });
+    }
+
+    const customers = await Customer.findAll({
+      where: {
+        companyId,
+        phone: { [Op.like]: `${prefix}%` },
+      },
+      attributes: ['id', 'companyId', 'name', 'phone', 'loyalty_points'],
+      order: [['name', 'ASC'], ['id', 'ASC']],
+      limit: 20,
+    });
+    const seenPhones = new Set();
+    const uniqueCustomers = customers.filter((customer) => {
+      const phone = String(customer.phone || '');
+      if (seenPhones.has(phone)) return false;
+      seenPhones.add(phone);
+      return true;
+    });
+
+    return res.status(200).json({ success: true, data: uniqueCustomers });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -117,6 +179,8 @@ const deleteCustomer = async (req, res) => {
 module.exports = {
   getCustomers,
   getCustomerById,
+  getCustomerByPhone,
+  searchCustomersByPhonePrefix,
   createCustomer,
   updateCustomer,
   deleteCustomer,

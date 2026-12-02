@@ -149,6 +149,40 @@ test('sales without a selected batch allocate available batches FIFO', async () 
   }
 });
 
+test('FIFO promotion eligibility includes only batches covering all paid units', async () => {
+  const batches = [makeBatch(1, 2), makeBatch(2, 4)];
+  const originalLoad = Module._load;
+  const utilityPath = path.resolve(__dirname, '../utils/inventoryBatches.js');
+  delete require.cache[utilityPath];
+  Module._load = function loadFifoPromotionBatches(request, parent, isMain) {
+    if (
+      request === '../mysql-models/ProductBatch' &&
+      parent?.filename === utilityPath
+    ) {
+      return { findAll: async () => batches };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const { getFifoPaidBatchIds } = require('../utils/inventoryBatches');
+    const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+    assert.deepEqual(await getFifoPaidBatchIds({
+      productId: 12,
+      paidQuantity: 4,
+      transaction,
+    }), [1, 2]);
+    assert.deepEqual(await getFifoPaidBatchIds({
+      productId: 12,
+      paidQuantity: 7,
+      transaction,
+    }), []);
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[utilityPath];
+  }
+});
+
 test('price-group allocation validates the locked batches and expiry', async () => {
   const batches = [
     {

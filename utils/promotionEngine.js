@@ -4,6 +4,7 @@ const { Op } = require('sequelize');
 const PromotionalOffer = require('../mysql-models/PromotionalOffer');
 const PromotionalCampaign = require('../mysql-models/PromotionalCampaign');
 const CampaignProduct = require('../mysql-models/CampaignProduct');
+const ProductBatch = require('../mysql-models/ProductBatch');
 const { calculatePromotionalFreeQuantity } = require('./promotionalOffers');
 
 const OFFER_TYPES = new Set([
@@ -33,6 +34,20 @@ const positiveValueOrFallback = (primary, fallback) => {
     : Number(fallback || 0);
 };
 
+const promotionMatchesSelectedBatches = (promotion, batchIds) => {
+  const eligibleIds = Array.isArray(promotion.batchIds) && promotion.batchIds.length
+    ? promotion.batchIds
+    : promotion.batchId === null || promotion.batchId === undefined
+      ? []
+      : [promotion.batchId];
+  if (!eligibleIds.length) return true;
+  const selectedIds = Array.isArray(batchIds)
+    ? [...new Set(batchIds.map(Number).filter(Number.isInteger))]
+    : [];
+  const eligibleSet = new Set(eligibleIds.map(Number).filter(Number.isInteger));
+  return selectedIds.length > 0 && selectedIds.every((id) => eligibleSet.has(id));
+};
+
 const hasValidPromotionTerms = (promotion, type) => {
   if (type === 'PERCENTAGE_DISCOUNT') {
     return positiveValueOrFallback(
@@ -59,6 +74,7 @@ const getPromotionForProduct = async ({
   product,
   billType,
   paidQuantity,
+  batchIds,
   companyId,
   transaction,
   now = new Date(),
@@ -74,18 +90,21 @@ const getPromotionForProduct = async ({
         ],
         isActive: true,
       },
-      include: [{
-        model: PromotionalCampaign,
-        as: 'campaign',
-        where: {
-          isActive: true,
-          startDate: { [Op.lte]: now },
-          endDate: { [Op.gte]: startOfCurrentDay },
-          ...(companyId
-            ? { [Op.or]: [{ companyId: null }, { companyId }] }
-            : { companyId: null }),
+      include: [
+        {
+          model: PromotionalCampaign,
+          as: 'campaign',
+          where: {
+            isActive: true,
+            startDate: { [Op.lte]: now },
+            endDate: { [Op.gte]: startOfCurrentDay },
+            ...(companyId
+              ? { [Op.or]: [{ companyId: null }, { companyId }] }
+              : { companyId: null }),
+          },
         },
-      }],
+        { model: ProductBatch, as: 'batch', attributes: ['id', 'batchNumber'] },
+      ],
       transaction,
     }),
     PromotionalOffer.findAll({
@@ -97,6 +116,11 @@ const getPromotionForProduct = async ({
           { [Op.or]: [{ productId: product.id }, ...(product.categoryId ? [{ categoryId: product.categoryId }] : [])] },
         ],
       },
+      include: [{
+        model: ProductBatch,
+        as: 'batch',
+        attributes: ['id', 'batchNumber'],
+      }],
       transaction,
     }),
   ]);
@@ -105,6 +129,7 @@ const getPromotionForProduct = async ({
     .filter((entry) =>
       entry.isActive !== false &&
       promotionEligibleForBill(entry, billType) &&
+      promotionMatchesSelectedBatches(entry, batchIds) &&
       entry.campaign &&
       entry.campaign.isActive &&
       new Date(entry.campaign.startDate) <= now &&
@@ -124,6 +149,7 @@ const getPromotionForProduct = async ({
     .filter((offer) =>
       offer.isActive &&
       promotionEligibleForBill(offer, billType) &&
+      promotionMatchesSelectedBatches(offer, batchIds) &&
       (!offer.startDate || new Date(offer.startDate) <= now) &&
       (!offer.endDate || new Date(offer.endDate).setHours(23, 59, 59, 999) >= now)
     )
@@ -192,8 +218,20 @@ const promotionPricing = (promotion, basePrice, paidQuantity) => {
   }
 };
 
+const promotionDiscountFields = (promotion, pricing) => {
+  const fields = {
+    discountPercentage: Number(pricing.discountPercentage) || 0,
+  };
+  if (promotion.offerType !== 'PERCENTAGE_DISCOUNT') {
+    fields.discountAmount = Number(pricing.discountAmount) || 0;
+  }
+  return fields;
+};
+
 module.exports = {
   OFFER_TYPES,
   getPromotionForProduct,
   promotionPricing,
+  promotionDiscountFields,
+  promotionMatchesSelectedBatches,
 };

@@ -59,9 +59,26 @@ function monthRange(year, zeroBasedMonth) {
   };
 }
 
-function indiaMonthRange(now = new Date(), monthsBack = 0) {
-  const indiaNow = new Date(now.getTime() + (5 * 60 + 30) * 60 * 1000);
-  return monthRange(indiaNow.getUTCFullYear(), indiaNow.getUTCMonth() - monthsBack);
+function indiaDateTime(value = new Date()) {
+  const indiaTime = new Date(value.getTime() + (5 * 60 + 30) * 60 * 1000);
+  const date = indiaTime.toISOString();
+  return `${date.slice(0, 10)} ${date.slice(11, 23)}`;
 }
 
-module.exports = { dateOnlyRange, monthRange, indiaMonthRange };
+function indiaDateOnly(value = new Date()) {
+  return indiaDateTime(value).slice(0, 10);
+}
+
+function indiaMonthRange(now = new Date(), monthsBack = 0) {
+  const indiaDate = indiaDateOnly(now);
+  const [year, month] = indiaDate.split('-').map(Number);
+  return monthRange(year, month - 1 - monthsBack);
+}
+
+module.exports = {
+  dateOnlyRange,
+  monthRange,
+  indiaDateOnly,
+  indiaDateTime,
+  indiaMonthRange,
+};

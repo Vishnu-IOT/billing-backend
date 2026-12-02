@@ -12,6 +12,8 @@ const router = express.Router();
 const {
   getCustomers,
   getCustomerById,
+  getCustomerByPhone,
+  searchCustomersByPhonePrefix,
   createCustomer,
   updateCustomer,
   deleteCustomer,
@@ -19,6 +21,8 @@ const {
 
 router.post('/add-Cusotmer', createCustomer);
 router.post('/add-Customer', createCustomer);
+router.get('/by-phone', getCustomerByPhone);
+router.get('/search-by-phone', searchCustomersByPhonePrefix);
 router.get('/get-Cusotmer', getCustomers);
 router.get('/get-Customer', getCustomers);
 router.delete('/delete-Cusotmer', deleteCustomer);

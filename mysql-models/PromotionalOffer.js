@@ -26,6 +26,19 @@ const PromotionalOffer = sequelize.define(
         key: 'id',
       },
     },
+    batchId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: {
+        model: 'product_batches',
+        key: 'id',
+      },
+      onDelete: 'RESTRICT',
+    },
+    batchIds: {
+      type: DataTypes.JSON,
+      allowNull: true,
+    },
     categoryId: {
       type: DataTypes.INTEGER,
       allowNull: true,

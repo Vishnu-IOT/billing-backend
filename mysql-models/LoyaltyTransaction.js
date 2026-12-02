@@ -25,10 +25,18 @@ const LoyaltyTransaction = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: false,
     },
+    previousBalance: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     balanceAfter: {
       type: DataTypes.INTEGER,
       allowNull: false,
       validate: { min: 0 },
+    },
+    monetaryValue: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
     },
     description: {
       type: DataTypes.TEXT,

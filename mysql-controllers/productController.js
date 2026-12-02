@@ -20,11 +20,19 @@ const {
 const { receivePurchaseBatch } = require('../utils/inventoryBatches');
 const { adjustedUnbatchedAverageCost } = require('../utils/inventoryValuation');
 const { getLatestBatchPriceHistory } = require('../utils/batchPriceHistory');
+const {
+  findAvailableProductBarcode,
+  getProductBarcodeFields,
+} = require('../utils/productBarcode');
 
 const isStaffRequest = (req) => req.authRole?.systemKey === 'STAFF';
+const productErrorStatus = (error, fallback) =>
+  error.status ||
+  (error.name === 'SequelizeUniqueConstraintError' ? 409 : fallback);
 
 const productForRequest = (req, product) => {
   const data = productWithMargin(product);
+  delete data.barcodeUniqueValue;
   if (isStaffRequest(req)) {
     for (const field of [
       'purchasePrice',
@@ -239,6 +247,10 @@ const createProduct = async (req, res) => {
       unitConfig
     );
     const pricing = resolveProductPricing(req.body);
+    const barcodeFields = await getProductBarcodeFields(Product, barcode, {
+      ProductVariant,
+      transaction,
+    });
     const product = await Product.create({
       name,
       HSNCode: HSNCode?.trim() || null,
@@ -253,7 +265,7 @@ const createProduct = async (req, res) => {
       ...unitConfig,
       discount,
       unit,
-      barcode,
+      ...barcodeFields,
       categoryId: categoryId === '' || categoryId === undefined ? null : categoryId,
       sku,
       batchNo,
@@ -295,10 +307,10 @@ const createProduct = async (req, res) => {
     }
 
     await transaction.commit();
-    return res.status(201).json(productWithMargin(product));
+    return res.status(201).json(productForRequest(req, product));
   } catch (error) {
     if (!transaction.finished) await transaction.rollback();
-    return res.status(400).json({ message: error.message });
+    return res.status(productErrorStatus(error, 400)).json({ message: error.message });
   }
 };
 
@@ -319,8 +331,25 @@ const updateProduct = async (req, res) => {
     }
 
     const updates = { ...req.body };
+    delete updates.barcodeUniqueValue;
     if (updates.categoryId === '') {
       updates.categoryId = null;
+    }
+    if (Object.prototype.hasOwnProperty.call(req.body, 'barcode')) {
+      const requestedBarcode = String(req.body.barcode ?? '').trim() || null;
+      const currentBarcode = String(product.barcode ?? '').trim() || null;
+      if (requestedBarcode === currentBarcode) {
+        delete updates.barcode;
+      } else {
+        Object.assign(
+          updates,
+          await getProductBarcodeFields(Product, req.body.barcode, {
+            ProductVariant,
+            transaction,
+            excludeProductId: product.id,
+          }),
+        );
+      }
     }
     const incomingUnitCost = req.body.unbatchedAcquisitionCost;
     delete updates.unbatchedAcquisitionCost;
@@ -384,10 +413,86 @@ const updateProduct = async (req, res) => {
 
     const updatedProduct = await Product.findByPk(req.params.id);
 
-    return res.status(200).json(productWithMargin(updatedProduct));
+    return res.status(200).json(productForRequest(req, updatedProduct));
   } catch (error) {
     if (!transaction.finished) await transaction.rollback();
-    return res.status(400).json({ message: error.message });
+    return res.status(productErrorStatus(error, 400)).json({ message: error.message });
+  }
+};
+
+const ensureProductBarcode = async (req, res) => {
+  const companyId = Number(req.loyaltyUser?.companyId);
+  if (!Number.isInteger(companyId) || companyId <= 0) {
+    return res.status(403).json({
+      success: false,
+      message: 'A valid authenticated company is required to generate a barcode',
+    });
+  }
+
+  const transaction = await sequelize.transaction();
+  try {
+    const product = await Product.findByPk(req.params.id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (!product) {
+      await transaction.rollback();
+      return res.status(404).json({
+        success: false,
+        message: 'Product not found',
+      });
+    }
+
+    const savedBarcode = String(product.barcode ?? '').trim();
+    if (savedBarcode) {
+      await transaction.commit();
+      return res.status(200).json(productForRequest(req, product));
+    }
+
+    const barcode = await findAvailableProductBarcode({
+      Product,
+      ProductVariant,
+      transaction,
+    });
+    await product.update(
+      { barcode, barcodeUniqueValue: barcode },
+      { transaction },
+    );
+    await transaction.commit();
+
+    return res.status(200).json(productForRequest(req, product));
+  } catch (error) {
+    if (!transaction.finished) await transaction.rollback();
+    return res.status(productErrorStatus(error, 500)).json({
+      success: false,
+      message: error.message || 'Failed to generate a product barcode',
+    });
+  }
+};
+
+const generateProductBarcodeCandidate = async (req, res) => {
+  const companyId = Number(req.loyaltyUser?.companyId);
+  if (!Number.isInteger(companyId) || companyId <= 0) {
+    return res.status(403).json({
+      success: false,
+      message: 'A valid authenticated company is required to generate a barcode',
+    });
+  }
+
+  try {
+    const barcode = await findAvailableProductBarcode({
+      Product,
+      ProductVariant,
+    });
+    return res.status(200).json({
+      success: true,
+      data: { barcode },
+    });
+  } catch (error) {
+    return res.status(productErrorStatus(error, 500)).json({
+      success: false,
+      message: error.message || 'Failed to generate a product barcode',
+    });
   }
 };
 
@@ -482,7 +587,7 @@ const updateStockBulk = async (req, res) => {
 
     return res.status(200).json({
       message: 'Stock updated successfully',
-      data: updatedProducts.map(productWithMargin),
+      data: updatedProducts.map((product) => productForRequest(req, product)),
     });
   } catch (error) {
     if (!transaction.finished) await transaction.rollback();
@@ -698,6 +803,8 @@ module.exports = {
   getProducts,
   getProductById,
   lookupProductByBarcode,
+  ensureProductBarcode,
+  generateProductBarcodeCandidate,
   createProduct,
   updateProduct,
   deleteProduct,

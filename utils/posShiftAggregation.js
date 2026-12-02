@@ -15,6 +15,8 @@ const NON_PAYMENT_KEYS = new Set([
   'storecreditamount',
   'returncredit',
   'returncreditamount',
+  'roundoff',
+  'paymentroundoff',
   'loyaltyredemption',
   'loyaltyredemptionamount',
   'loyaltypointsredeemed',
@@ -73,6 +75,7 @@ const normalizePaymentAllocations = ({
   totalAmount,
   returnCreditAmount = 0,
   loyaltyRedemptionAmount = 0,
+  paymentRoundOff = 0,
 }) => {
   const details = parsePaymentDetails(paymentDetails);
   const cents = Object.fromEntries(PAYMENT_BUCKETS.map((bucket) => [bucket, 0]));
@@ -137,7 +140,8 @@ const normalizePaymentAllocations = ({
       0,
       toCents(totalAmount) -
         toCents(returnCreditAmount) -
-        toCents(loyaltyRedemptionAmount)
+        toCents(loyaltyRedemptionAmount) +
+        Math.round((Number(paymentRoundOff) || 0) * 100)
     );
     if (dueCents > 0) {
       const method = normalizeKey(paymentMethod);
@@ -159,9 +163,14 @@ const buildStoredPaymentDetails = ({
   totalAmount,
   returnCreditAmount = 0,
   loyaltyRedemptionAmount = 0,
+  paymentRoundOff,
   returnCredit,
 }) => {
   const details = parsePaymentDetails(paymentDetails);
+  const hasPaymentRoundOff =
+    paymentRoundOff !== undefined || details?.paymentRoundOff !== undefined;
+  const resolvedPaymentRoundOff =
+    paymentRoundOff ?? details?.paymentRoundOff ?? 0;
   return {
     ...(!Array.isArray(details) && details && typeof details === 'object' ? details : {}),
     ...normalizePaymentAllocations({
@@ -170,12 +179,16 @@ const buildStoredPaymentDetails = ({
       totalAmount,
       returnCreditAmount,
       loyaltyRedemptionAmount,
+      paymentRoundOff: resolvedPaymentRoundOff,
     }),
     ...((returnCredit || details?.returnCredit) && {
       returnCredit: returnCredit || details.returnCredit,
     }),
     ...(loyaltyRedemptionAmount > 0 && {
       loyaltyRedemptionAmount: Number(loyaltyRedemptionAmount),
+    }),
+    ...(hasPaymentRoundOff && {
+      paymentRoundOff: Number(resolvedPaymentRoundOff) || 0,
     }),
   };
 };
@@ -239,4 +252,5 @@ module.exports = {
   normalizePaymentAllocations,
   buildStoredPaymentDetails,
   recalculatePosShiftTotals,
+  parsePaymentDetails,
 };

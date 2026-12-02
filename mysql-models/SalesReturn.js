@@ -48,6 +48,22 @@ const SalesReturn = sequelize.define(
       allowNull: false,
       defaultValue: 0,
     },
+    grossReturnedAmount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
+    },
+    returnCreditRestoredAmount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
+    },
+    loyaltyRedemptionRestoredAmount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
+    },
+    loyaltyPointsRestored: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     quantityUnit: {
       type: DataTypes.ENUM('PCS', 'KG'),
       allowNull: false,

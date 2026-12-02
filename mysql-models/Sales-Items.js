@@ -20,6 +20,11 @@ const SalesItem = sequelize.define(
       onDelete: 'CASCADE',
     },
 
+    cartOrder: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
+
     productId: {
       type: DataTypes.INTEGER,
       allowNull: false,
@@ -94,6 +99,16 @@ const SalesItem = sequelize.define(
         model: 'product_batches',
         key: 'id',
       },
+    },
+
+    promotionBatchId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
+
+    promotionBatchNo: {
+      type: DataTypes.STRING(255),
+      allowNull: true,
     },
 
     purchaseCost: {

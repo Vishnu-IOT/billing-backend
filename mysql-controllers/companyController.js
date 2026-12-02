@@ -108,6 +108,9 @@ const addUser = async (req, res) => {
     if (!name?.trim() || !email || !password) {
       return res.status(400).json({ success: false, message: 'Name, email, and password are required' });
     }
+    if (typeof password !== 'string' || password.length < 8) {
+      return res.status(400).json({ success: false, message: 'Password must be at least 8 characters long' });
+    }
     const { role: assignedRole, error, forbidden } = await getAssignableRole(
       req.body.roleId,
       role,

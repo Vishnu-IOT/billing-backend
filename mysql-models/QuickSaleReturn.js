@@ -37,6 +37,22 @@ const QuickSaleReturn = sequelize.define(
       type: DataTypes.DECIMAL(12, 2),
       allowNull: false,
     },
+    grossReturnedAmount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
+    },
+    returnCreditRestoredAmount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
+    },
+    loyaltyRedemptionRestoredAmount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
+    },
+    loyaltyPointsRestored: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     idempotencyKey: {
       type: DataTypes.STRING(100),
       allowNull: false,

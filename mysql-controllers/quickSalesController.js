@@ -18,24 +18,13 @@ const {
   getUnbatchedStockQuantity,
 } = require('../utils/inventoryStock');
 const { initializeQuickSaleOpeningStock } = require('../utils/quickSaleOpeningStock');
+const { companyForQuickSaleRequest } = require('../utils/quickSaleCompany');
+const {
+  linkQuickSaleAliasStock,
+  restoreQuickSaleAliasStock,
+} = require('../utils/quickSaleLinking');
 
 const GST_RATES = new Set([0, 0.1, 0.25, 1.5, 3, 5, 6, 12, 18, 28, 40]);
-
-function companyForRequest(req) {
-  const requestedCompanyId = Number(req.query.companyId || req.body.companyId || req.user?.companyId);
-  if (!Number.isInteger(requestedCompanyId) || requestedCompanyId <= 0) {
-    throw Object.assign(new Error('A valid company is required'), { status: 400 });
-  }
-  if (
-    !req.isSystemAdministrator &&
-    Number(req.user?.companyId) !== requestedCompanyId
-  ) {
-    throw Object.assign(new Error('Quick Sale data can only be accessed for the authenticated company'), {
-      status: 403,
-    });
-  }
-  return requestedCompanyId;
-}
 
 function dateFilters(query) {
   const filters = [];
@@ -132,7 +121,7 @@ async function findRegisteredProductForName(name) {
 
 const resolveQuickSaleCode = async (req, res) => {
   try {
-    const companyId = companyForRequest(req);
+    const companyId = companyForQuickSaleRequest(req);
     const barcode = String(req.query.barcode || '').trim();
     const name = String(req.query.name || '').trim();
     if (!barcode && !name) {
@@ -214,7 +203,7 @@ const resolveQuickSaleCode = async (req, res) => {
 
 const listQuickSaleAliases = async (req, res) => {
   try {
-    const companyId = companyForRequest(req);
+    const companyId = companyForQuickSaleRequest(req);
     const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(req.query.pageSize, 10) || 25));
     const offset = (page - 1) * pageSize;
@@ -273,6 +262,11 @@ const listQuickSaleAliases = async (req, res) => {
         as: 'linkedProduct',
         attributes: ['id', 'name', 'sku', 'barcode'],
         required: false,
+      }, {
+        model: ProductBatch,
+        as: 'linkedBatch',
+        attributes: ['id', 'batchNumber', 'mfgDate', 'expiryDate', 'mrp', 'availableQuantity'],
+        required: false,
       }],
       order: [['updatedAt', 'DESC'], ['id', 'DESC']],
       limit: pageSize,
@@ -292,13 +286,15 @@ const listQuickSaleAliases = async (req, res) => {
         `SELECT qsi.quickSaleAliasId,
             COUNT(DISTINCT qsi.saleId) AS invoiceCount,
             SUM(qsi.quantity) AS quantitySold,
+            SUM(COALESCE(qr.returnedQuantity, 0)) AS returnedQuantity,
             SUM(qsi.netAmount) AS grossSales,
             SUM(COALESCE(qr.returnedAmount, 0)) AS returnedAmount
          FROM quick_sale_sale_items qsi
          JOIN sales s ON s.id = qsi.saleId
          LEFT JOIN pos_shifts ps ON ps.id = s.shiftId
          LEFT JOIN (
-           SELECT quickSaleSaleItemId, SUM(returnedAmount) AS returnedAmount
+           SELECT quickSaleSaleItemId, SUM(quantity) AS returnedQuantity,
+             SUM(returnedAmount) AS returnedAmount
            FROM quick_sale_returns
            GROUP BY quickSaleSaleItemId
          ) qr ON qr.quickSaleSaleItemId = qsi.id
@@ -319,6 +315,7 @@ const listQuickSaleAliases = async (req, res) => {
         `SELECT qsi.quickSaleAliasId,
             COUNT(DISTINCT qsi.saleId) AS invoiceCount,
             SUM(qsi.quantity) AS quantitySold,
+            SUM(COALESCE(qr.returnedQuantity, 0)) AS returnedQuantity,
             SUM(qsi.netAmount) AS grossSales,
             SUM(COALESCE(qr.returnedAmount, 0)) AS returnedAmount,
             MIN(s.saleDate) AS firstSoldAt,
@@ -326,7 +323,8 @@ const listQuickSaleAliases = async (req, res) => {
          FROM quick_sale_sale_items qsi
          JOIN sales s ON s.id = qsi.saleId
          LEFT JOIN (
-           SELECT quickSaleSaleItemId, SUM(returnedAmount) AS returnedAmount
+           SELECT quickSaleSaleItemId, SUM(quantity) AS returnedQuantity,
+             SUM(returnedAmount) AS returnedAmount
            FROM quick_sale_returns
            GROUP BY quickSaleSaleItemId
          ) qr ON qr.quickSaleSaleItemId = qsi.id
@@ -344,6 +342,7 @@ const listQuickSaleAliases = async (req, res) => {
       {
         invoiceCount: Number(row.invoiceCount || 0),
         quantitySold: Number(row.quantitySold || 0),
+        returnedQuantity: Number(row.returnedQuantity || 0),
         grossSales: Number(row.grossSales || 0),
         returnedAmount: Number(row.returnedAmount || 0),
         netSales: Number(row.grossSales || 0) - Number(row.returnedAmount || 0),
@@ -354,6 +353,7 @@ const listQuickSaleAliases = async (req, res) => {
       {
         invoiceCount: Number(row.invoiceCount || 0),
         quantitySold: Number(row.quantitySold || 0),
+        returnedQuantity: Number(row.returnedQuantity || 0),
         grossSales: Number(row.grossSales || 0),
         returnedAmount: Number(row.returnedAmount || 0),
         firstSoldAt: row.firstSoldAt || null,
@@ -362,25 +362,34 @@ const listQuickSaleAliases = async (req, res) => {
     ]));
     return res.json({
       success: true,
-      data: aliases.map((alias) => ({
-        ...alias,
-        verifiedTaxRate: safeNumber(alias.verifiedTaxRate),
-        metrics: metricById.get(Number(alias.id)) || {
+      data: aliases.map((alias) => {
+        const historical = historyById.get(Number(alias.id)) || {
           invoiceCount: 0,
           quantitySold: 0,
-          grossSales: 0,
-          returnedAmount: 0,
-          netSales: 0,
-        },
-        historicalMetrics: historyById.get(Number(alias.id)) || {
-          invoiceCount: 0,
-          quantitySold: 0,
+          returnedQuantity: 0,
           grossSales: 0,
           returnedAmount: 0,
           firstSoldAt: null,
           lastSoldAt: null,
-        },
-      })),
+        };
+        return {
+          ...alias,
+          verifiedTaxRate: safeNumber(alias.verifiedTaxRate),
+          linkableQuantity: Math.max(
+            0,
+            Number(historical.quantitySold || 0) - Number(historical.returnedQuantity || 0),
+          ),
+          metrics: metricById.get(Number(alias.id)) || {
+            invoiceCount: 0,
+            quantitySold: 0,
+            returnedQuantity: 0,
+            grossSales: 0,
+            returnedAmount: 0,
+            netSales: 0,
+          },
+          historicalMetrics: historical,
+        };
+      }),
       pagination: {
         page,
         pageSize,
@@ -396,7 +405,7 @@ const listQuickSaleAliases = async (req, res) => {
 
 const getQuickSaleAliasAudit = async (req, res) => {
   try {
-    const companyId = companyForRequest(req);
+    const companyId = companyForQuickSaleRequest(req);
     const aliasId = Number(req.params.id);
     const alias = await QuickSaleAlias.findOne({ where: { id: aliasId, companyId } });
     if (!alias) return res.status(404).json({ success: false, message: 'Quick Sale alias not found' });
@@ -420,7 +429,7 @@ const getQuickSaleAliasAudit = async (req, res) => {
 async function updateAlias(req, res, action, mutate) {
   const transaction = await sequelize.transaction();
   try {
-    const companyId = companyForRequest(req);
+    const companyId = companyForQuickSaleRequest(req);
     const alias = await QuickSaleAlias.findOne({
       where: { id: Number(req.params.id), companyId },
       transaction,
@@ -438,6 +447,10 @@ async function updateAlias(req, res, action, mutate) {
       verifiedPriceType: alias.verifiedPriceType,
       mappingStatus: alias.mappingStatus,
       linkedProductId: alias.linkedProductId,
+      linkedProductBatchId: alias.linkedProductBatchId,
+      linkedQuantity: safeNumber(alias.linkedQuantity),
+      mappedBy: alias.mappedBy,
+      mappedAt: alias.mappedAt,
       reviewStatus: alias.reviewStatus,
     };
     const { reason, ...updates } = await mutate(alias, transaction);
@@ -449,6 +462,10 @@ async function updateAlias(req, res, action, mutate) {
       verifiedPriceType: alias.verifiedPriceType,
       mappingStatus: alias.mappingStatus,
       linkedProductId: alias.linkedProductId,
+      linkedProductBatchId: alias.linkedProductBatchId,
+      linkedQuantity: safeNumber(alias.linkedQuantity),
+      mappedBy: alias.mappedBy,
+      mappedAt: alias.mappedAt,
       reviewStatus: alias.reviewStatus,
     };
     await QuickSaleAuditEvent.create({
@@ -502,22 +519,73 @@ const verifyQuickSaleGst = (req, res) => updateAlias(req, res, 'GST_VERIFIED', a
   };
 });
 
-const mapQuickSaleAlias = (req, res) => updateAlias(req, res, 'PRODUCT_MAPPED', async () => {
-  const productId = Number(req.body.productId);
-  if (!Number.isInteger(productId) || productId <= 0) {
-    throw Object.assign(new Error('A valid productId is required'), { status: 400 });
+const mapQuickSaleAlias = (req, res) => updateAlias(
+  req,
+  res,
+  'PRODUCT_MAPPED',
+  async (alias, transaction) => linkQuickSaleAliasStock({
+    alias,
+    productId: Number(req.body.productId),
+    batchId: Number(req.body.batchId),
+    companyId: companyForQuickSaleRequest(req),
+    actorUserId: req.user.id,
+    transaction,
+  }),
+);
+
+const listQuickSaleProductBatches = async (req, res) => {
+  try {
+    const companyId = companyForQuickSaleRequest(req);
+    const alias = await QuickSaleAlias.findOne({
+      where: { id: Number(req.params.id), companyId },
+    });
+    if (!alias) return res.status(404).json({ success: false, message: 'Quick Sale alias not found' });
+
+    const productId = Number(req.query.productId);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      throw Object.assign(new Error('A valid productId is required'), { status: 400 });
+    }
+    const product = await Product.findByPk(productId);
+    if (!product) {
+      throw Object.assign(new Error('The selected registered product does not exist'), { status: 404 });
+    }
+    const batches = await ProductBatch.findAll({
+      where: {
+        productId,
+        companyId,
+        availableQuantity: { [Op.gt]: 0 },
+      },
+      attributes: [
+        'id',
+        'productId',
+        'batchNumber',
+        'mfgDate',
+        'expiryDate',
+        'mrp',
+        'availableQuantity',
+      ],
+      order: [['createdAt', 'ASC'], ['id', 'ASC']],
+    });
+    const today = new Date().toISOString().slice(0, 10);
+    return res.json({
+      success: true,
+      data: batches.map((batch) => {
+        const expiryDate = batch.expiryDate instanceof Date
+          ? batch.expiryDate.toISOString().slice(0, 10)
+          : String(batch.expiryDate || '').slice(0, 10);
+        return {
+          ...batch.toJSON(),
+          mrp: Number(batch.mrp || 0),
+          availableQuantity: Number(batch.availableQuantity || 0),
+          isExpired: Boolean(expiryDate && expiryDate < today),
+        };
+      }),
+    });
+  } catch (error) {
+    console.error('Quick Sale product batches failed:', error);
+    return res.status(error.status || 500).json({ success: false, message: error.message });
   }
-  const product = await Product.findByPk(productId);
-  if (!product) {
-    throw Object.assign(new Error('The selected registered product does not exist'), { status: 404 });
-  }
-  return {
-    mappingStatus: 'LINKED',
-    linkedProductId: product.id,
-    mappedBy: req.user.id,
-    mappedAt: new Date(),
-  };
-});
+};
 
 const markQuickSaleAliasReviewed = (req, res) =>
   updateAlias(req, res, 'REVIEWED', async () => ({
@@ -526,25 +594,30 @@ const markQuickSaleAliasReviewed = (req, res) =>
     reviewedAt: new Date(),
   }));
 
-const unlinkQuickSaleAlias = (req, res) => updateAlias(req, res, 'PRODUCT_UNLINKED', async () => {
-  const reason = String(req.body.reason || '').trim();
-  if (!reason || reason.length > 255) {
-    throw Object.assign(new Error('A reason of 1 to 255 characters is required to unlink a product'), {
-      status: 400,
+const unlinkQuickSaleAlias = (req, res) => updateAlias(
+  req,
+  res,
+  'PRODUCT_UNLINKED',
+  async (alias, transaction) => {
+    const reason = String(req.body.reason || '').trim();
+    if (!reason || reason.length > 255) {
+      throw Object.assign(new Error('A reason of 1 to 255 characters is required to unlink a product'), {
+        status: 400,
+      });
+    }
+    return restoreQuickSaleAliasStock({
+      alias,
+      companyId: companyForQuickSaleRequest(req),
+      actorUserId: req.user.id,
+      transaction,
+      reason,
     });
-  }
-  return {
-    mappingStatus: 'UNLINKED',
-    linkedProductId: null,
-    mappedBy: null,
-    mappedAt: null,
-    reason,
-  };
-});
+  },
+);
 
 const quickSaleReport = async (req, res) => {
   try {
-    const companyId = companyForRequest(req);
+    const companyId = companyForQuickSaleRequest(req);
     const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(req.query.pageSize, 10) || 25));
     const offset = (page - 1) * pageSize;
@@ -651,6 +724,7 @@ const quickSaleReport = async (req, res) => {
 module.exports = {
   getQuickSaleAliasAudit,
   listQuickSaleAliases,
+  listQuickSaleProductBatches,
   mapQuickSaleAlias,
   markQuickSaleAliasReviewed,
   quickSaleReport,

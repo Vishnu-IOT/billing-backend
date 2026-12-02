@@ -17,6 +17,10 @@ const QuickSaleSaleItem = sequelize.define(
       references: { model: 'sales', key: 'id' },
       onDelete: 'CASCADE',
     },
+    cartOrder: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     quickSaleAliasId: {
       type: DataTypes.INTEGER,
       allowNull: false,

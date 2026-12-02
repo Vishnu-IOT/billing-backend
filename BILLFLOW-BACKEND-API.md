@@ -524,7 +524,8 @@ Rules:
 - Each stock receipt creates or updates a `ProductBatch` record.
 - A product can have multiple active batches with different prices and expiry dates.
 - FIFO/manual allocation is used to allocate stock for sales.
-- Sales and returns restore stock to the original batch.
+- Good-condition sales returns restore saleable stock to the original batch; damaged and expired returns are tracked separately and do not increase saleable stock.
+- Product batches keep independent `damagedQuantity` and `expiredQuantity` balances for supplier returns.
 - Batch stock is not allowed to go negative.
 - Server-side transactions and row locks are used to prevent concurrent stock oversell issues.
 
@@ -561,9 +562,16 @@ The corrected backend preserves the project’s configured pricing behavior:
 ### Return / cancellation
 1. The sale item and its original batch are identified.
 2. Quantity is validated against remaining returnable quantity.
-3. Stock is restored to the original batch.
+3. Good-condition stock is restored to the original batch; damaged/expired B2C returns increase their separate batch balances.
 4. The related stock movement is written as `RETURN`.
 5. Promotion-linked returns are currently rejected by the configured return policy. Invoice cancellation restores the original batch stock and retains the invoice and promotion history.
+
+### Supplier purchase return
+1. `GET /api/purchase-returns/purchase/:purchaseId/items` returns the original purchase lines and current saleable, damaged, and expired quantities for each linked batch.
+2. `POST /api/purchase-returns` accepts an optional per-item `returnCondition` of `GOOD`, `DAMAGED`, or `EXPIRED`; omitted values retain the existing `GOOD` behavior.
+3. Returns are checked against the selected condition balance and the purchase line's remaining returnable quantity. The batch is row-locked and deductions, supplier debit-note history, payable/credit adjustments, and stock movement are committed together.
+4. Damaged/expired returns deduct only the corresponding condition balance; saleable batch and product totals are unchanged. Cancelling the debit note restores the same balance.
+5. The condition balances are initialized from batch-linked non-GOOD sales-return records. Older unbatched returns cannot be assigned to a batch automatically.
 
 ---
 

@@ -36,9 +36,9 @@ router.get(
   getShiftDetails
 );
 
-router.post('/hold', holdCart);
-router.get('/hold', getHoldCarts);
-router.post('/hold/:id/resume', resumeHoldCart);
-router.delete('/hold/:id', cancelHoldCart);
+router.post('/hold', authenticateLoyaltyUser, holdCart);
+router.get('/hold', authenticateLoyaltyUser, getHoldCarts);
+router.post('/hold/:id/resume', authenticateLoyaltyUser, resumeHoldCart);
+router.delete('/hold/:id', authenticateLoyaltyUser, cancelHoldCart);
 
 module.exports = router;

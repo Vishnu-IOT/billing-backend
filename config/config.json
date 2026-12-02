@@ -1,7 +1,7 @@
 {
   "development": {
     "username": "vishnu",
-    "password": "Vishnu@1234",
+    "password": "",
     "database": "billing",
     "host": "127.0.0.1",
     "dialect": "mysql"

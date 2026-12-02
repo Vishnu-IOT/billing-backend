@@ -15,7 +15,7 @@ const authenticateLoyaltyUser = async (req, res, next) => {
   }
 
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    const payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
     if (!payload || typeof payload !== 'object' || !Number.isInteger(Number(payload.id))) {
       return res.status(401).json({ success: false, message: 'Invalid authentication token' });
     }

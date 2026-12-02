@@ -7,7 +7,19 @@ const Company = require('../mysql-models/Company');
 const Customer = require('../mysql-models/Customer');
 const Party = require('../mysql-models/Party');
 const { calculateInventoryValuation } = require('../utils/inventoryValuation');
-const { indiaMonthRange } = require('../utils/inclusiveDateRange');
+const {
+  indiaDateOnly,
+  indiaDateTime,
+  indiaMonthRange,
+} = require('../utils/inclusiveDateRange');
+const { calculateMonthlyProfit, calculateTodaySales } = require('../utils/dashboardMetrics');
+const SalesItem = require('../mysql-models/Sales-Items');
+const SalesReturn = require('../mysql-models/SalesReturn');
+const QuickSaleSaleItem = require('../mysql-models/QuickSaleSaleItem');
+const QuickSaleReturn = require('../mysql-models/QuickSaleReturn');
+
+const dateOnlyValue = (value) =>
+  value instanceof Date ? value.toISOString().slice(0, 10) : String(value || '').slice(0, 10);
 
 const getExpiryAlertBatches = async (expiryDateCondition) =>
   ProductBatch.findAll({
@@ -28,6 +40,7 @@ const getExpiryAlertBatches = async (expiryDateCondition) =>
 const dashboardData = async (req, res) => {
   try {
     const now = new Date();
+    const todayDate = indiaDateOnly(now);
     const today = new Date(now);
     today.setHours(0, 0, 0, 0);
     const expiringThrough = new Date(today);
@@ -80,7 +93,7 @@ const dashboardData = async (req, res) => {
         'Dashboard inventory valuation requires exactly one active company because products are not company-scoped'
       );
     }
-    const companyId = companies[0].id;
+    const companyId = Number(req.user?.companyId || companies[0].id);
     const [products, batches] = await Promise.all([
       Product.findAll({
         attributes: ['id', 'stockQuantity', 'unbatchedAverageCost'],
@@ -93,6 +106,102 @@ const dashboardData = async (req, res) => {
       }),
     ]);
     const stockValue = calculateInventoryValuation(products, batches);
+    const monthlySales = await Sale.findAll({
+      attributes: ['id', 'baseRate', 'totalAmount', 'saleDate'],
+      where: {
+        companyId,
+        bill_type: 'B2C',
+        paymentStatus: { [Op.ne]: 'Cancelled' },
+        saleDate: {
+          [Op.gte]: currentMonthRange.start,
+          [Op.lte]: todayDate,
+        },
+        createdAt: { [Op.lte]: indiaDateTime(now) },
+      },
+      raw: true,
+    });
+    const saleIds = monthlySales.map((sale) => sale.id);
+    const [salesItems, quickSaleItems] = saleIds.length
+      ? await Promise.all([
+          SalesItem.findAll({
+            attributes: [
+              'saleId',
+              'baseRate',
+              'netRate',
+              'quantity',
+              'purchaseCost',
+              'productBatchId',
+            ],
+            where: { saleId: { [Op.in]: saleIds } },
+            include: [{
+              model: ProductBatch,
+              attributes: ['inventoryUnitCost', 'purchasePrice'],
+              required: false,
+            }],
+            raw: true,
+            nest: true,
+          }),
+          QuickSaleSaleItem.findAll({
+            attributes: ['saleId', 'netAmount', 'taxableAmount', 'gstVerificationStatus'],
+            where: { saleId: { [Op.in]: saleIds } },
+            raw: true,
+          }),
+        ])
+      : [[], []];
+    const returnDateRange = {
+      [Op.gte]: `${currentMonthRange.start} 00:00:00`,
+      [Op.lte]: indiaDateTime(now),
+    };
+    const returnSaleFilter = {
+      companyId,
+      bill_type: 'B2C',
+      paymentStatus: { [Op.ne]: 'Cancelled' },
+    };
+    const [salesReturns, quickSaleReturns] = await Promise.all([
+      SalesReturn.findAll({
+        attributes: ['returnedAmount', 'quantity', 'returnCondition', 'createdAt'],
+        where: { createdAt: returnDateRange },
+        include: [
+          { model: Sale, required: true, attributes: [], where: returnSaleFilter },
+          {
+            model: SalesItem,
+            as: 'saleItem',
+            required: true,
+            attributes: ['baseRate', 'netRate', 'purchaseCost', 'productBatchId'],
+            include: [{
+              model: ProductBatch,
+              attributes: ['inventoryUnitCost', 'purchasePrice'],
+              required: false,
+            }],
+          },
+        ],
+      }),
+      QuickSaleReturn.findAll({
+        attributes: ['returnedAmount', 'createdAt'],
+        where: { createdAt: returnDateRange },
+        include: [
+          { model: Sale, required: true, attributes: [], where: returnSaleFilter },
+          {
+            model: QuickSaleSaleItem,
+            as: 'saleItem',
+            required: true,
+            attributes: ['netAmount', 'taxableAmount', 'gstVerificationStatus'],
+          },
+        ],
+      }),
+    ]);
+    const monthlyProfit = calculateMonthlyProfit({
+      sales: monthlySales,
+      salesItems,
+      quickSaleItems,
+      salesReturns,
+      quickSaleReturns,
+    });
+    const todaySales = calculateTodaySales(
+      monthlySales.filter((sale) => dateOnlyValue(sale.saleDate) === todayDate),
+      salesReturns.filter((returned) => indiaDateOnly(new Date(returned.createdAt)) === todayDate),
+      quickSaleReturns.filter((returned) => indiaDateOnly(new Date(returned.createdAt)) === todayDate),
+    );
     const [expiredBatches, expiringBatches] = await Promise.all([
       getExpiryAlertBatches({ [Op.lt]: today }),
       getExpiryAlertBatches({ [Op.between]: [today, expiringThrough] }),
@@ -184,6 +293,10 @@ const dashboardData = async (req, res) => {
         purchase: Number(totalPurchase),
         profit: Number(profit),
         stockValue: Number(stockValue),
+        todaySales,
+        monthlyProfit: monthlyProfit.amount,
+        monthlyProfitComplete: monthlyProfit.complete,
+        monthlyProfitLimitations: monthlyProfit.limitations,
       },
       chartData,
       recentSales,

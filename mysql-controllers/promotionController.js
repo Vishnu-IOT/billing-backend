@@ -15,7 +15,11 @@ const {
   calculatePrice,
   resolveSalePricing,
 } = require('../utils/productMargin');
-const { getPromotionForProduct, promotionPricing } = require('../utils/promotionEngine');
+const {
+  getPromotionForProduct,
+  promotionPricing,
+  promotionDiscountFields,
+} = require('../utils/promotionEngine');
 const {
   getUnbatchedStockQuantity,
   getProductAvailableQuantity,
@@ -77,6 +81,36 @@ const validatePromotion = async (input, { campaignProduct = false, current = {} 
   if (data.giftProductId && !(await Product.findByPk(data.giftProductId))) {
     throw new Error(`Gift product not found: ${data.giftProductId}`);
   }
+  const hasInputBatchIds = Object.prototype.hasOwnProperty.call(input, 'batchIds');
+  const hasInputBatchId = Object.prototype.hasOwnProperty.call(input, 'batchId');
+  const rawBatchIds = hasInputBatchIds
+    ? input.batchIds
+    : hasInputBatchId
+      ? (input.batchId === null || input.batchId === '' ? [] : [input.batchId])
+      : Array.isArray(current.batchIds)
+        ? current.batchIds
+        : (data.batchId === null || data.batchId === undefined || data.batchId === ''
+          ? []
+          : [data.batchId]);
+  if (rawBatchIds !== null && rawBatchIds !== undefined && !Array.isArray(rawBatchIds)) {
+    throw new Error('batchIds must be an array');
+  }
+  const batchIds = [...new Set((rawBatchIds || []).map((value) =>
+    numberField(value, 'batchIds', { min: 1 })
+  ))];
+  if (batchIds.length) {
+    if (!data.productId) {
+      throw new Error('batchIds require a product-specific promotion');
+    }
+    const batches = await ProductBatch.findAll({
+      where: { id: { [Op.in]: batchIds } },
+      attributes: ['id', 'productId'],
+    });
+    if (batches.length !== batchIds.length ||
+        batches.some((batch) => Number(batch.productId) !== Number(data.productId))) {
+      throw new Error('batchId must belong to the selected product');
+    }
+  }
   if (!['BOTH', 'B2B', 'B2C'].includes(String(data.eligibleBillType || 'BOTH').toUpperCase())) {
     throw new Error('eligibleBillType must be BOTH, B2B, or B2C');
   }
@@ -132,6 +166,8 @@ const validatePromotion = async (input, { campaignProduct = false, current = {} 
     name: campaignProduct ? undefined : String(name).trim(),
     offerType,
     productId: data.productId || null,
+    batchId: batchIds.length === 1 ? batchIds[0] : null,
+    batchIds: batchIds.length ? batchIds : null,
     categoryId: campaignProduct ? null : (data.categoryId || null),
     buyQuantity,
     freeQuantity,
@@ -165,6 +201,7 @@ const listOffers = async (req, res) => {
         { model: Product, as: 'Product', attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit'] },
         { model: Category, attributes: ['id', ['category', 'name']] },
         { model: Product, as: 'giftProduct', attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit'] },
+        { model: ProductBatch, as: 'batch', attributes: ['id', 'batchNumber', 'expiryDate'] },
       ],
       order: [['priority', 'DESC'], ['id', 'ASC']],
     });
@@ -181,6 +218,7 @@ const getOffer = async (req, res) => {
         { model: Product, as: 'Product', attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit'] },
         { model: Category, attributes: ['id', ['category', 'name']] },
         { model: Product, as: 'giftProduct', attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit'] },
+        { model: ProductBatch, as: 'batch', attributes: ['id', 'batchNumber', 'expiryDate'] },
       ],
     });
     if (!data) return res.status(404).json({ success: false, message: 'Offer not found' });
@@ -238,6 +276,7 @@ const listCampaigns = async (req, res) => {
           { model: Product, as: 'product', attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit'] },
           { model: Category, as: 'category', attributes: ['id', ['category', 'name']] },
           { model: Product, as: 'giftProduct', attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit'] },
+          { model: ProductBatch, as: 'batch', attributes: ['id', 'batchNumber', 'expiryDate'] },
         ],
       }],
       order: [['priority', 'DESC'], ['startDate', 'DESC'], ['id', 'ASC']],
@@ -258,6 +297,7 @@ const getCampaign = async (req, res) => {
           { model: Product, as: 'product', attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit'] },
           { model: Category, as: 'category', attributes: ['id', ['category', 'name']] },
           { model: Product, as: 'giftProduct', attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit'] },
+          { model: ProductBatch, as: 'batch', attributes: ['id', 'batchNumber', 'expiryDate'] },
         ],
       }],
     });
@@ -449,6 +489,21 @@ const previewPromotion = async (req, res) => {
       product,
       billType,
       paidQuantity,
+      batchIds: req.query.batchId !== undefined
+        ? [Number(req.query.batchId)]
+        : (() => {
+            if (req.query.batchAllocations === undefined) return [];
+            let allocations;
+            try {
+              allocations = JSON.parse(req.query.batchAllocations);
+            } catch {
+              throw new Error('batchAllocations must be valid JSON');
+            }
+            if (!Array.isArray(allocations)) {
+              throw new Error('batchAllocations must be a non-empty array');
+            }
+            return [...new Set(allocations.map((allocation) => Number(allocation.batchId)))];
+          })(),
       companyId,
     });
     const sameProductGift = promotion &&
@@ -702,18 +757,21 @@ const previewPromotion = async (req, res) => {
             sellingPriceType: selectedPriceGroup?.priceType || product.sellingPriceType,
           }
         : product;
+      const promotionFields = promotion
+        ? promotionDiscountFields(promotion, promotionPrice)
+        : {
+            discountPercentage: Number(req.query.discountPercentage) > 0
+              ? Number(req.query.discountPercentage)
+              : salePricing.discountPercentage,
+            discountAmount: promotionPrice.discountAmount || 0,
+          };
       return calculateInvoiceItem({
         quantity: allocation.quantity,
         paidQuantity: allocation.paid,
         freeQuantity: allocation.free,
         totalQuantity: allocation.quantity,
         price: promotionPrice.price,
-        discountPercentage: promotion
-          ? promotionPrice.discountPercentage || 0
-          : Number(req.query.discountPercentage) > 0
-            ? Number(req.query.discountPercentage)
-            : salePricing.discountPercentage,
-        discountAmount: promotionPrice.discountAmount || 0,
+        ...promotionFields,
       }, allocationProduct, 'sale');
     });
     const pricing = calculateInvoiceTotals(linePricing, 0, 0, {
@@ -785,6 +843,8 @@ const previewPromotion = async (req, res) => {
           type: promotion.offerType,
           campaignId: promotion.campaignId || null,
           campaignName: promotion.campaignName || null,
+          batchId: promotion.batchId || null,
+          batchNumber: promotion.batch?.batchNumber || null,
           priority: Number(promotion.priority || 0),
           reason: promotion.reason,
           giftProductId: promotion.giftProductId || (promotion.freeQuantity > 0 ? product.id : null),

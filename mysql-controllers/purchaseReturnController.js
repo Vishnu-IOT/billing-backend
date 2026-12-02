@@ -14,6 +14,11 @@ const PurchaseReturnCreditApplication = require('../mysql-models/PurchaseReturnC
 const StockMovement = require('../mysql-models/StockMovement');
 const { normalizeProductQuantity } = require('../utils/productQuantity');
 const {
+  normalizeInventoryCondition,
+  conditionStockField,
+  nextConditionQuantity,
+} = require('../utils/batchConditionStock');
+const {
   calculatePurchaseReturnItem,
   calculateReturnTotals,
   round2,
@@ -501,6 +506,7 @@ const getPurchaseReturnItems = async (req, res) => {
           attributes: [
             'id', 'batchNumber', 'mrp', 'purchasePrice', 'salePrice',
             'gstPercentage', 'mfgDate', 'expiryDate', 'availableQuantity',
+            'damagedQuantity', 'expiredQuantity',
             'companyId', 'productId',
           ],
         },
@@ -530,6 +536,8 @@ const getPurchaseReturnItems = async (req, res) => {
           Math.round((totalPurchased - previous.quantity + Number.EPSILON) * 1000) / 1000
         ),
         currentBatchAvailableQuantity: Number(item.ProductBatch?.availableQuantity || 0),
+        currentBatchDamagedQuantity: Number(item.ProductBatch?.damagedQuantity || 0),
+        currentBatchExpiredQuantity: Number(item.ProductBatch?.expiredQuantity || 0),
         batchReferenceValid: Boolean(
           item.productBatchId &&
           item.ProductBatch &&
@@ -654,6 +662,7 @@ const createPurchaseReturn = async (req, res) => {
       productBatchId: Number(item.productBatchId),
       quantity: item.quantity,
       quantityUnit: item.quantityUnit,
+      returnCondition: normalizeInventoryCondition(item.returnCondition ?? item.condition),
     }));
     if (normalizedItems.some((item) =>
       !Number.isInteger(item.purchaseItemId) || !Number.isInteger(item.productBatchId)
@@ -751,6 +760,7 @@ const createPurchaseReturn = async (req, res) => {
         { quantity: submitted.quantity, quantityUnit: submitted.quantityUnit },
         product
       );
+      const returnCondition = submitted.returnCondition;
       const alreadyReturned = previous.get(Number(purchaseItem.id)) || {
         quantity: 0,
         paidQuantity: 0,
@@ -774,15 +784,41 @@ const createPurchaseReturn = async (req, res) => {
           400
         );
       }
-      const availableQuantity = Number(batch.availableQuantity || 0);
+      const stockField = conditionStockField(returnCondition);
+      const availableQuantity = Number(batch[stockField] || 0);
       if (quantity.quantity > availableQuantity) {
         throw failure(
-          `${product.name}, batch ${batch.batchNumber}: return quantity exceeds current available stock (${availableQuantity} ${quantity.quantityUnit})`,
+          `${product.name}, batch ${batch.batchNumber}: return quantity exceeds current ${returnCondition.toLowerCase()} stock (${availableQuantity} ${quantity.quantityUnit})`,
           409
         );
       }
-      if (Number(product.stockQuantity || 0) < quantity.quantity) {
+      if (
+        returnCondition === 'GOOD' &&
+        Number(product.stockQuantity || 0) < quantity.quantity
+      ) {
         throw failure(`${product.name}: aggregate stock is lower than the selected batch stock`, 409);
+      }
+      const nextStockQuantity = nextConditionQuantity(
+        availableQuantity,
+        -quantity.quantity
+      );
+      if (returnCondition === 'GOOD') {
+        await batch.update(
+          {
+            availableQuantity: nextStockQuantity,
+            quantity: nextStockQuantity,
+          },
+          { transaction }
+        );
+        await product.update(
+          { stockQuantity: Number(product.stockQuantity || 0) - quantity.quantity },
+          { transaction }
+        );
+      } else {
+        await batch.update(
+          { [stockField]: nextStockQuantity },
+          { transaction }
+        );
       }
 
       const paidPurchased = Number(purchaseItem.paidQuantity ?? purchaseItem.quantity ?? 0);
@@ -808,6 +844,7 @@ const createPurchaseReturn = async (req, res) => {
         batchNumber: batch.batchNumber,
         mrp: batch.mrp,
         quantity: quantity.quantity,
+        returnCondition,
         paidQuantity,
         freeQuantity,
         quantityUnit: quantity.quantityUnit,
@@ -816,6 +853,7 @@ const createPurchaseReturn = async (req, res) => {
         expiryDate: batch.expiryDate,
         product,
         batch,
+        nextStockQuantity,
       });
     }
 
@@ -888,25 +926,16 @@ const createPurchaseReturn = async (req, res) => {
       { returnNumber: `PR-${String(record.id).padStart(8, '0')}` },
       { transaction }
     );
-    const savedItems = itemSnapshots.map(({ product, batch, ...item }) => ({
-      ...item,
-      purchaseReturnId: record.id,
-    }));
+    const savedItems = itemSnapshots.map((item) => {
+      const savedItem = { ...item };
+      delete savedItem.product;
+      delete savedItem.batch;
+      delete savedItem.nextStockQuantity;
+      return { ...savedItem, purchaseReturnId: record.id };
+    });
     await PurchaseReturnItem.bulkCreate(savedItems, { transaction });
 
     for (const item of itemSnapshots) {
-      const availableQuantity = Number(item.batch.availableQuantity || 0) - item.quantity;
-      await item.batch.update(
-        {
-          availableQuantity,
-          quantity: availableQuantity,
-        },
-        { transaction }
-      );
-      await item.product.update(
-        { stockQuantity: Number(item.product.stockQuantity || 0) - item.quantity },
-        { transaction }
-      );
       await StockMovement.create({
         warehouseId: purchase.warehouseId || 1,
         productId: item.productId,
@@ -916,7 +945,9 @@ const createPurchaseReturn = async (req, res) => {
         quantityUnit: item.quantityUnit,
         referenceType: 'PurchaseReturn',
         referenceId: String(record.id),
-        notes: `Purchase return ${record.returnNumber} for ${purchase.invoiceNumber}`,
+        notes: item.returnCondition === 'GOOD'
+          ? `Purchase return ${record.returnNumber} for ${purchase.invoiceNumber}`
+          : `${item.returnCondition} purchase return ${record.returnNumber} for ${purchase.invoiceNumber}`,
         performedBy: req.user.id,
       }, { transaction });
     }
@@ -1010,12 +1041,24 @@ const cancelPurchaseReturn = async (req, res) => {
       if (!product || !batch) {
         throw failure(`Cannot restore original batch ${item.batchNumber}; inventory record is missing`, 409);
       }
-      const nextAvailable = Number(batch.availableQuantity || 0) + Number(item.quantity);
-      await batch.update({ availableQuantity: nextAvailable, quantity: nextAvailable }, { transaction });
-      await product.update(
-        { stockQuantity: Number(product.stockQuantity || 0) + Number(item.quantity) },
-        { transaction }
+      const returnCondition = normalizeInventoryCondition(item.returnCondition);
+      const stockField = conditionStockField(returnCondition);
+      const nextQuantity = nextConditionQuantity(
+        batch[stockField],
+        Number(item.quantity)
       );
+      if (returnCondition === 'GOOD') {
+        await batch.update(
+          { availableQuantity: nextQuantity, quantity: nextQuantity },
+          { transaction }
+        );
+        await product.update(
+          { stockQuantity: Number(product.stockQuantity || 0) + Number(item.quantity) },
+          { transaction }
+        );
+      } else {
+        await batch.update({ [stockField]: nextQuantity }, { transaction });
+      }
       await StockMovement.create({
         warehouseId: purchase.warehouseId || 1,
         productId: item.productId,
@@ -1025,7 +1068,9 @@ const cancelPurchaseReturn = async (req, res) => {
         quantityUnit: item.quantityUnit,
         referenceType: 'PurchaseReturnCancellation',
         referenceId: String(record.id),
-        notes: `Stock restored for cancelled purchase return ${record.returnNumber}`,
+        notes: returnCondition === 'GOOD'
+          ? `Stock restored for cancelled purchase return ${record.returnNumber}`
+          : `${returnCondition} stock restored for cancelled purchase return ${record.returnNumber}`,
         performedBy: req.user.id,
       }, { transaction });
     }

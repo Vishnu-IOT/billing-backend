@@ -25,6 +25,11 @@ const PurchaseReturnItem = sequelize.define(
       allowNull: false,
       defaultValue: 'PCS',
     },
+    returnCondition: {
+      type: DataTypes.ENUM('GOOD', 'DAMAGED', 'EXPIRED'),
+      allowNull: false,
+      defaultValue: 'GOOD',
+    },
     purchaseRate: { type: DataTypes.DECIMAL(12, 4), allowNull: false },
     priceType: { type: DataTypes.ENUM('WITH_GST', 'WITHOUT_GST'), allowNull: false },
     gstPercentage: { type: DataTypes.DECIMAL(5, 2), allowNull: false, defaultValue: 0 },
