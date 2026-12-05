@@ -9,6 +9,10 @@ const StockMovement = sequelize.define(
       primaryKey: true,
       autoIncrement: true,
     },
+    companyId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     warehouseId: {
       type: DataTypes.INTEGER,
       allowNull: false,
@@ -23,7 +27,17 @@ const StockMovement = sequelize.define(
       allowNull: true,
     },
     movementType: {
-      type: DataTypes.ENUM('SALE', 'PURCHASE', 'TRANSFER_IN', 'TRANSFER_OUT', 'ADJUSTMENT', 'RETURN', 'PURCHASE_RETURN'),
+      type: DataTypes.ENUM(
+        'SALE',
+        'PURCHASE',
+        'TRANSFER_IN',
+        'TRANSFER_OUT',
+        'ADJUSTMENT',
+        'RETURN',
+        'PURCHASE_RETURN',
+        'PRODUCTION_CONSUME',
+        'PRODUCTION_OUTPUT',
+      ),
       allowNull: false,
     },
     quantity: {

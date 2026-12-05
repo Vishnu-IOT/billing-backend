@@ -24,6 +24,7 @@ const DocumentItem = require('./DocumentItem');
 const Expense = require('./Expense');
 const StockAdjustment = require('./StockAdjustment');
 const ProductBatch = require('./ProductBatch');
+const Warehouse = require('./Warehouse');
 const EInvoice = require('./EInvoice');
 const EWayBill = require('./EWayBill');
 const NotificationTemplate = require('./NotificationTemplate');
@@ -356,6 +357,13 @@ Product.hasMany(StockAdjustment, {
 StockAdjustment.belongsTo(Product, {
   foreignKey: 'productId',
 });
+Warehouse.hasMany(StockAdjustment, { foreignKey: 'warehouseId' });
+StockAdjustment.belongsTo(Warehouse, { foreignKey: 'warehouseId' });
+ProductBatch.hasMany(StockAdjustment, { foreignKey: 'productBatchId' });
+StockAdjustment.belongsTo(ProductBatch, {
+  foreignKey: 'productBatchId',
+  as: 'batch',
+});
 
 // Sale → EInvoice
 Sale.hasOne(EInvoice, {
@@ -450,17 +458,34 @@ InvoiceSettings.belongsTo(Company, {
   as: 'company',
 });
 
-const Warehouse = require('./Warehouse');
 const StockMovement = require('./StockMovement');
 const StockTransfer = require('./StockTransfer');
 const StockTransferItem = require('./StockTransferItem');
+const WarehouseStockBalance = require('./WarehouseStockBalance');
+const CompanyProductInventory = require('./CompanyProductInventory');
+const CompanyInventorySettings = require('./CompanyInventorySettings');
+const InventoryReconciliationCase = require('./InventoryReconciliationCase');
+const InventoryReconciliationItem = require('./InventoryReconciliationItem');
+const ProductionRecipe = require('./ProductionRecipe');
+const ProductionRecipeItem = require('./ProductionRecipeItem');
+const ProductionOrder = require('./ProductionOrder');
+const ProductionOrderInput = require('./ProductionOrderInput');
+const ProductionOrderOutput = require('./ProductionOrderOutput');
+const ProductPackConfiguration = require('./ProductPackConfiguration');
+const PackingOrder = require('./PackingOrder');
+const PackingOrderOutput = require('./PackingOrderOutput');
+const InventoryMovement = require('./InventoryMovement');
 
 // Warehouse associations
 Warehouse.hasMany(StockMovement, { foreignKey: 'warehouseId' });
 StockMovement.belongsTo(Warehouse, { foreignKey: 'warehouseId' });
+Company.hasMany(Warehouse, { foreignKey: 'companyId', as: 'warehouses' });
+Warehouse.belongsTo(Company, { foreignKey: 'companyId', as: 'company' });
 
 Product.hasMany(StockMovement, { foreignKey: 'productId' });
 StockMovement.belongsTo(Product, { foreignKey: 'productId' });
+Company.hasMany(StockMovement, { foreignKey: 'companyId' });
+StockMovement.belongsTo(Company, { foreignKey: 'companyId' });
 
 Warehouse.hasMany(StockTransfer, { foreignKey: 'fromWarehouseId', as: 'OutgoingTransfers' });
 Warehouse.hasMany(StockTransfer, { foreignKey: 'toWarehouseId', as: 'IncomingTransfers' });
@@ -472,6 +497,131 @@ StockTransferItem.belongsTo(StockTransfer, { foreignKey: 'stockTransferId' });
 
 Product.hasMany(StockTransferItem, { foreignKey: 'productId' });
 StockTransferItem.belongsTo(Product, { foreignKey: 'productId' });
+ProductBatch.hasMany(StockTransferItem, { foreignKey: 'productBatchId' });
+StockTransferItem.belongsTo(ProductBatch, { foreignKey: 'productBatchId' });
+Company.hasMany(StockTransfer, { foreignKey: 'companyId' });
+StockTransfer.belongsTo(Company, { foreignKey: 'companyId' });
+
+Company.hasMany(WarehouseStockBalance, { foreignKey: 'companyId' });
+WarehouseStockBalance.belongsTo(Company, { foreignKey: 'companyId' });
+Warehouse.hasMany(WarehouseStockBalance, { foreignKey: 'warehouseId' });
+WarehouseStockBalance.belongsTo(Warehouse, { foreignKey: 'warehouseId' });
+Product.hasMany(WarehouseStockBalance, { foreignKey: 'productId' });
+WarehouseStockBalance.belongsTo(Product, { foreignKey: 'productId' });
+ProductBatch.hasMany(WarehouseStockBalance, { foreignKey: 'productBatchId' });
+WarehouseStockBalance.belongsTo(ProductBatch, { foreignKey: 'productBatchId' });
+Company.hasMany(CompanyProductInventory, { foreignKey: 'companyId' });
+CompanyProductInventory.belongsTo(Company, { foreignKey: 'companyId' });
+Product.hasMany(CompanyProductInventory, { foreignKey: 'productId' });
+CompanyProductInventory.belongsTo(Product, { foreignKey: 'productId' });
+Company.hasOne(CompanyInventorySettings, {
+  foreignKey: 'companyId',
+  as: 'inventorySettings',
+});
+CompanyInventorySettings.belongsTo(Company, { foreignKey: 'companyId' });
+
+Product.hasMany(InventoryReconciliationCase, { foreignKey: 'productId' });
+InventoryReconciliationCase.belongsTo(Product, { foreignKey: 'productId' });
+InventoryReconciliationCase.hasMany(InventoryReconciliationItem, {
+  foreignKey: 'reconciliationCaseId',
+  as: 'items',
+  onDelete: 'RESTRICT',
+});
+InventoryReconciliationItem.belongsTo(InventoryReconciliationCase, {
+  foreignKey: 'reconciliationCaseId',
+  as: 'reconciliationCase',
+});
+ProductBatch.hasMany(InventoryReconciliationItem, { foreignKey: 'productBatchId' });
+InventoryReconciliationItem.belongsTo(ProductBatch, { foreignKey: 'productBatchId' });
+
+Company.hasMany(ProductionRecipe, { foreignKey: 'companyId' });
+ProductionRecipe.belongsTo(Company, { foreignKey: 'companyId' });
+Product.hasMany(ProductionRecipe, { foreignKey: 'finishedProductId' });
+ProductionRecipe.belongsTo(Product, { foreignKey: 'finishedProductId', as: 'finishedProduct' });
+ProductionRecipe.hasMany(ProductionRecipeItem, {
+  foreignKey: 'recipeId',
+  as: 'items',
+  onDelete: 'CASCADE',
+});
+ProductionRecipeItem.belongsTo(ProductionRecipe, { foreignKey: 'recipeId', as: 'recipe' });
+Product.hasMany(ProductionRecipeItem, { foreignKey: 'productId' });
+ProductionRecipeItem.belongsTo(Product, { foreignKey: 'productId' });
+
+Company.hasMany(ProductionOrder, { foreignKey: 'companyId' });
+ProductionOrder.belongsTo(Company, { foreignKey: 'companyId' });
+Warehouse.hasMany(ProductionOrder, { foreignKey: 'warehouseId' });
+ProductionOrder.belongsTo(Warehouse, { foreignKey: 'warehouseId' });
+ProductionRecipe.hasMany(ProductionOrder, { foreignKey: 'recipeId' });
+ProductionOrder.belongsTo(ProductionRecipe, { foreignKey: 'recipeId' });
+Product.hasMany(ProductionOrder, { foreignKey: 'productId' });
+ProductionOrder.belongsTo(Product, { foreignKey: 'productId' });
+ProductionOrder.hasMany(ProductionOrderInput, {
+  foreignKey: 'productionOrderId',
+  as: 'inputs',
+  onDelete: 'CASCADE',
+});
+ProductionOrderInput.belongsTo(ProductionOrder, { foreignKey: 'productionOrderId' });
+ProductionOrder.hasMany(ProductionOrderOutput, {
+  foreignKey: 'productionOrderId',
+  as: 'outputs',
+  onDelete: 'CASCADE',
+});
+ProductionOrderOutput.belongsTo(ProductionOrder, { foreignKey: 'productionOrderId' });
+Product.hasMany(ProductionOrderInput, { foreignKey: 'productId' });
+ProductionOrderInput.belongsTo(Product, { foreignKey: 'productId' });
+ProductBatch.hasMany(ProductionOrderInput, { foreignKey: 'productBatchId' });
+ProductionOrderInput.belongsTo(ProductBatch, { foreignKey: 'productBatchId' });
+Product.hasMany(ProductionOrderOutput, { foreignKey: 'productId' });
+ProductionOrderOutput.belongsTo(Product, { foreignKey: 'productId' });
+ProductBatch.hasMany(ProductionOrderOutput, { foreignKey: 'productBatchId' });
+ProductionOrderOutput.belongsTo(ProductBatch, { foreignKey: 'productBatchId' });
+
+Company.hasMany(ProductPackConfiguration, { foreignKey: 'companyId' });
+ProductPackConfiguration.belongsTo(Company, { foreignKey: 'companyId' });
+Product.hasMany(ProductPackConfiguration, {
+  foreignKey: 'rawMaterialProductId',
+  as: 'rawPackConfigurations',
+});
+ProductPackConfiguration.belongsTo(Product, {
+  foreignKey: 'rawMaterialProductId',
+  as: 'rawMaterialProduct',
+});
+Product.hasMany(ProductPackConfiguration, {
+  foreignKey: 'finishedProductId',
+  as: 'finishedPackConfigurations',
+});
+ProductPackConfiguration.belongsTo(Product, {
+  foreignKey: 'finishedProductId',
+  as: 'finishedProduct',
+});
+
+Company.hasMany(PackingOrder, { foreignKey: 'companyId' });
+PackingOrder.belongsTo(Company, { foreignKey: 'companyId' });
+ProductBatch.hasMany(PackingOrder, {
+  foreignKey: 'sourceProductBatchId',
+  as: 'packingOrders',
+});
+PackingOrder.belongsTo(ProductBatch, {
+  foreignKey: 'sourceProductBatchId',
+  as: 'sourceBatch',
+});
+PackingOrder.hasMany(PackingOrderOutput, {
+  foreignKey: 'packingOrderId',
+  as: 'outputs',
+  onDelete: 'RESTRICT',
+});
+PackingOrderOutput.belongsTo(PackingOrder, { foreignKey: 'packingOrderId' });
+Product.hasMany(PackingOrderOutput, { foreignKey: 'productId' });
+PackingOrderOutput.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
+ProductBatch.hasOne(PackingOrderOutput, { foreignKey: 'productBatchId' });
+PackingOrderOutput.belongsTo(ProductBatch, { foreignKey: 'productBatchId', as: 'batch' });
+
+Company.hasMany(InventoryMovement, { foreignKey: 'companyId' });
+InventoryMovement.belongsTo(Company, { foreignKey: 'companyId' });
+Product.hasMany(InventoryMovement, { foreignKey: 'productId' });
+InventoryMovement.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
+ProductBatch.hasMany(InventoryMovement, { foreignKey: 'productBatchId' });
+InventoryMovement.belongsTo(ProductBatch, { foreignKey: 'productBatchId', as: 'batch' });
 
 Warehouse.hasMany(Sale, { foreignKey: 'warehouseId' });
 Sale.belongsTo(Warehouse, { foreignKey: 'warehouseId' });
@@ -557,6 +707,20 @@ module.exports = {
   StockMovement,
   StockTransfer,
   StockTransferItem,
+  WarehouseStockBalance,
+  CompanyProductInventory,
+  CompanyInventorySettings,
+  InventoryReconciliationCase,
+  InventoryReconciliationItem,
+  ProductionRecipe,
+  ProductionRecipeItem,
+  ProductionOrder,
+  ProductionOrderInput,
+  ProductionOrderOutput,
+  ProductPackConfiguration,
+  PackingOrder,
+  PackingOrderOutput,
+  InventoryMovement,
   Account,
   JournalEntry,
   JournalLine,

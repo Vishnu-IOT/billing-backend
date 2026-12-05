@@ -3,8 +3,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  getLinkableQuantity,
   linkQuickSaleAliasStock,
   restoreQuickSaleAliasStock,
+  restoreQuickSaleAliasReturnedStock,
+  deductQuickSaleAliasSoldStock,
 } = require('../utils/quickSaleLinking');
 
 function fixture({
@@ -14,6 +17,7 @@ function fixture({
   quantityReturned = 2,
   expiryDate = null,
   batchFound = true,
+  warehouseStockEnabled = false,
 } = {}) {
   const transaction = { LOCK: { UPDATE: 'UPDATE' } };
   const batch = {
@@ -36,6 +40,7 @@ function fixture({
     },
   };
   const movements = [];
+  const warehouseAdjustments = [];
   const dependencies = {
     db: {
       query: async () => [{ quantitySold, quantityReturned }],
@@ -55,14 +60,40 @@ function fixture({
     Movement: {
       create: async (movement) => movements.push(movement),
     },
+    Settings: {
+      findOne: async () => ({ warehouseStockEnabled }),
+    },
+    Warehouse: {
+      findOne: async ({ where }) => ({ id: where.id }),
+    },
+    adjustWarehouseBatchStock: async (adjustment) => warehouseAdjustments.push(adjustment),
   };
   const alias = {
     id: 5,
     mappingStatus: 'UNLINKED',
     linkedProductId: null,
+    linkedWarehouseId: null,
+    linkedQuantity: 0,
+    update: async function update(values) {
+      Object.assign(this, values);
+    },
   };
-  return { alias, batch, product, movements, transaction, dependencies };
+  return { alias, batch, product, movements, warehouseAdjustments, transaction, dependencies };
 }
+
+test('Quick Sale reconciliation excludes sales invoices that were cancelled', async () => {
+  let query;
+  const quantity = await getLinkableQuantity(5, 1, null, {
+    query: async (sql, options) => {
+      query = { sql, options };
+      return [{ quantitySold: 5, quantityReturned: 2 }];
+    },
+  });
+
+  assert.equal(quantity, 3);
+  assert.match(query.sql, /paymentStatus IS NULL OR s\.paymentStatus <> 'Cancelled'/);
+  assert.deepEqual(query.options.replacements, { aliasId: 5, companyId: 1 });
+});
 
 test('links a Quick Sale alias to the chosen batch and deducts net sold quantity once', async () => {
   const state = fixture();
@@ -174,6 +205,25 @@ test('allows an alias with no unreturned sales to map without changing inventory
   assert.equal(state.movements.length, 0);
 });
 
+test('links Quick Sale stock through the selected warehouse balance when warehouse mode is enabled', async () => {
+  const state = fixture({ warehouseStockEnabled: true });
+  const changes = await linkQuickSaleAliasStock({
+    alias: state.alias,
+    productId: 10,
+    batchId: 20,
+    warehouseId: 3,
+    companyId: 1,
+    actorUserId: 7,
+    transaction: state.transaction,
+  }, state.dependencies);
+
+  assert.equal(changes.linkedWarehouseId, 3);
+  assert.equal(state.warehouseAdjustments.length, 1);
+  assert.equal(state.warehouseAdjustments[0].quantityDelta, -3);
+  assert.equal(state.warehouseAdjustments[0].warehouseId, 3);
+  assert.equal(state.movements.length, 0);
+});
+
 test('unlink restores the original batch and product stock in one reversal movement', async () => {
   const state = fixture({ availableQuantity: 7, stockQuantity: 7 });
   state.alias.mappingStatus = 'LINKED';
@@ -195,4 +245,155 @@ test('unlink restores the original batch and product stock in one reversal movem
   assert.equal(updates.linkedProductBatchId, null);
   assert.equal(updates.linkedQuantity, 0);
   assert.equal(updates.reason, 'Corrected product selection');
+});
+
+test('unlink restores stock through the warehouse used for the original Quick Sale link', async () => {
+  const state = fixture({ warehouseStockEnabled: true });
+  Object.assign(state.alias, {
+    mappingStatus: 'LINKED',
+    linkedProductId: 10,
+    linkedProductBatchId: 20,
+    linkedWarehouseId: 3,
+    linkedQuantity: 3,
+  });
+  const updates = await restoreQuickSaleAliasStock({
+    alias: state.alias,
+    companyId: 1,
+    actorUserId: 7,
+    transaction: state.transaction,
+    reason: 'Corrected product selection',
+  }, state.dependencies);
+
+  assert.equal(state.warehouseAdjustments.length, 1);
+  assert.equal(state.warehouseAdjustments[0].quantityDelta, 3);
+  assert.equal(state.warehouseAdjustments[0].warehouseId, 3);
+  assert.equal(state.movements.length, 0);
+  assert.equal(updates.linkedWarehouseId, null);
+});
+
+test('Quick Sale return restores legacy batch stock and reduces linked quantity', async () => {
+  const state = fixture({ availableQuantity: 7, stockQuantity: 7 });
+  Object.assign(state.alias, {
+    mappingStatus: 'LINKED',
+    linkedProductId: 10,
+    linkedProductBatchId: 20,
+    linkedWarehouseId: 1,
+    linkedQuantity: 3,
+  });
+
+  const result = await restoreQuickSaleAliasReturnedStock({
+    alias: state.alias,
+    quantity: 2,
+    companyId: 1,
+    actorUserId: 7,
+    transaction: state.transaction,
+  }, state.dependencies);
+
+  assert.equal(result.linkedQuantity, 1);
+  assert.equal(state.alias.linkedQuantity, 1);
+  assert.equal(state.batch.availableQuantity, 9);
+  assert.equal(state.product.stockQuantity, 9);
+  assert.equal(state.movements[0].movementType, 'RETURN');
+  assert.equal(state.movements[0].referenceType, 'QuickSaleReturn');
+});
+
+test('Quick Sale return restores the original warehouse batch when warehouse mode is enabled', async () => {
+  const state = fixture({ warehouseStockEnabled: true });
+  Object.assign(state.alias, {
+    mappingStatus: 'LINKED',
+    linkedProductId: 10,
+    linkedProductBatchId: 20,
+    linkedWarehouseId: 3,
+    linkedQuantity: 3,
+  });
+
+  const result = await restoreQuickSaleAliasReturnedStock({
+    alias: state.alias,
+    quantity: 1,
+    companyId: 1,
+    actorUserId: 7,
+    transaction: state.transaction,
+  }, state.dependencies);
+
+  assert.equal(result.linkedQuantity, 2);
+  assert.equal(state.warehouseAdjustments.length, 1);
+  assert.equal(state.warehouseAdjustments[0].quantityDelta, 1);
+  assert.equal(state.warehouseAdjustments[0].warehouseId, 3);
+  assert.equal(state.movements.length, 0);
+});
+
+test('Quick Sale return cannot restore more stock than the alias reconciliation quantity', async () => {
+  const state = fixture();
+  Object.assign(state.alias, {
+    mappingStatus: 'LINKED',
+    linkedProductId: 10,
+    linkedProductBatchId: 20,
+    linkedQuantity: 1,
+  });
+
+  await assert.rejects(
+    restoreQuickSaleAliasReturnedStock({
+      alias: state.alias,
+      quantity: 2,
+      companyId: 1,
+      actorUserId: 7,
+      transaction: state.transaction,
+    }, state.dependencies),
+    { status: 409 },
+  );
+  assert.equal(state.batch.availableQuantity, 10);
+  assert.equal(state.product.stockQuantity, 10);
+  assert.equal(state.movements.length, 0);
+});
+
+test('editing a linked Quick Sale sale deducts only the added quantity', async () => {
+  const state = fixture({ availableQuantity: 10, stockQuantity: 10 });
+  Object.assign(state.alias, {
+    mappingStatus: 'LINKED',
+    linkedProductId: 10,
+    linkedProductBatchId: 20,
+    linkedWarehouseId: 1,
+    linkedQuantity: 3,
+  });
+
+  const result = await deductQuickSaleAliasSoldStock({
+    alias: state.alias,
+    quantity: 2,
+    companyId: 1,
+    actorUserId: 7,
+    transaction: state.transaction,
+    referenceId: '44',
+  }, state.dependencies);
+
+  assert.equal(result.linkedQuantity, 5);
+  assert.equal(state.alias.linkedQuantity, 5);
+  assert.equal(state.batch.availableQuantity, 8);
+  assert.equal(state.product.stockQuantity, 8);
+  assert.equal(state.movements[0].movementType, 'SALE');
+  assert.equal(state.movements[0].referenceType, 'QuickSaleSaleEdit');
+  assert.equal(state.movements[0].referenceId, '44');
+});
+
+test('editing a linked Quick Sale sale deducts added quantity from the original warehouse', async () => {
+  const state = fixture({ warehouseStockEnabled: true });
+  Object.assign(state.alias, {
+    mappingStatus: 'LINKED',
+    linkedProductId: 10,
+    linkedProductBatchId: 20,
+    linkedWarehouseId: 3,
+    linkedQuantity: 3,
+  });
+
+  await deductQuickSaleAliasSoldStock({
+    alias: state.alias,
+    quantity: 2,
+    companyId: 1,
+    actorUserId: 7,
+    transaction: state.transaction,
+  }, state.dependencies);
+
+  assert.equal(state.warehouseAdjustments.length, 1);
+  assert.equal(state.warehouseAdjustments[0].quantityDelta, -2);
+  assert.equal(state.warehouseAdjustments[0].warehouseId, 3);
+  assert.equal(state.alias.linkedQuantity, 5);
 });

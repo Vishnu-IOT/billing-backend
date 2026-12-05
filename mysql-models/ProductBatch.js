@@ -103,6 +103,11 @@ const ProductBatch = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: true,
     },
+    reconciliationStatus: {
+      type: DataTypes.ENUM('PENDING', 'VERIFIED', 'ARCHIVED'),
+      allowNull: false,
+      defaultValue: 'PENDING',
+    },
   },
   {
     tableName: 'product_batches',

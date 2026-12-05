@@ -20,10 +20,6 @@ const {
   promotionPricing,
   promotionDiscountFields,
 } = require('../utils/promotionEngine');
-const {
-  getUnbatchedStockQuantity,
-  getProductAvailableQuantity,
-} = require('../utils/inventoryStock');
 
 const OFFER_TYPES = new Set([
   'BUY_X_GET_Y_FREE',
@@ -512,8 +508,9 @@ const previewPromotion = async (req, res) => {
     const allBatches = await ProductBatch.findAll({
       where: {
         productId: product.id,
+        companyId,
         availableQuantity: { [Op.gt]: 0 },
-        ...(useProductSalesPrice ? { companyId } : {}),
+        reconciliationStatus: 'VERIFIED',
       },
       order: [['createdAt', 'ASC'], ['id', 'ASC']],
       attributes: [
@@ -578,16 +575,6 @@ const previewPromotion = async (req, res) => {
       (total, batch) => total + Number(batch.availableQuantity || 0),
       0
     );
-    const productStock = Number(product.stockQuantity || 0);
-    let unbatchedRemaining = useProductSalesPrice || selectedPriceGroup
-      ? 0
-      : getUnbatchedStockQuantity(
-          productStock,
-          allBatches.reduce(
-            (total, batch) => total + Number(batch.availableQuantity || 0),
-            0
-          )
-        );
     let manualPaidByBatch = null;
     if (req.query.batchId !== undefined && req.query.batchAllocations !== undefined) {
       throw new Error('Provide either batchId or batchAllocations, not both');
@@ -637,10 +624,7 @@ const previewPromotion = async (req, res) => {
     if (useProductSalesPrice && !manualPaidByBatch) {
       throw new Error('POS promotion previews require explicit batch allocations');
     }
-    const stockAvailable = useProductSalesPrice
-      ? availableQuantity
-      : getProductAvailableQuantity(productStock, availableQuantity);
-    if (stockAvailable < totalStockQuantity) {
+    if (availableQuantity < totalStockQuantity) {
       throw new Error('Insufficient available batch stock for this product and promotion');
     }
 
@@ -659,16 +643,10 @@ const previewPromotion = async (req, res) => {
           paidRemaining -= quantity;
         }
       }
+      if (paidRemaining > 0.001) {
+        throw new Error('Insufficient available batch stock for this product and promotion');
+      }
     }
-    let unbatchedPaid = paidQuantity - [...paidByBatch.values()]
-      .reduce((total, quantity) => total + quantity, 0);
-    if (unbatchedPaid > unbatchedRemaining + 0.001) {
-      throw new Error('Insufficient available batch stock for this product and promotion');
-    }
-    unbatchedPaid = Math.max(0, unbatchedPaid);
-    unbatchedRemaining -= unbatchedPaid;
-
-    let unbatchedFree = 0;
     for (const batch of priceGroupBatches) {
       const batchId = Number(batch.id);
       const paid = Number(paidByBatch.get(batchId) || 0);
@@ -681,17 +659,8 @@ const previewPromotion = async (req, res) => {
         remainingFree -= free;
       }
     }
-    if (remainingFree > unbatchedRemaining + 0.001) {
+    if (remainingFree > 0.001) {
       throw new Error('Insufficient available batch stock for this product and promotion');
-    }
-    unbatchedFree = remainingFree;
-    if (unbatchedPaid + unbatchedFree > 0) {
-      fifoAllocations.push({
-        batch: null,
-        quantity: unbatchedPaid + unbatchedFree,
-        paid: unbatchedPaid,
-        free: unbatchedFree,
-      });
     }
 
     const allocationBaseTotal = fifoAllocations.reduce((total, allocation) => {
@@ -791,32 +760,23 @@ const previewPromotion = async (req, res) => {
         attributes: ['id', 'name', 'barcode', 'unitType', 'baseUnit', 'stockQuantity'],
       });
       if (!giftProduct) throw new Error('Configured gift product no longer exists');
-      if (useProductSalesPrice) {
-        const giftBatches = await ProductBatch.findAll({
-          where: {
-            productId: giftProduct.id,
-            companyId,
-            availableQuantity: { [Op.gt]: 0 },
-          },
-          attributes: ['availableQuantity', 'expiryDate'],
-        });
-        giftAvailableQuantity = giftBatches.reduce((total, batch) => {
-          const expiryDate = batch.expiryDate instanceof Date
-            ? batch.expiryDate.toISOString().slice(0, 10)
-            : String(batch.expiryDate || '').slice(0, 10);
-          return !expiryDate || expiryDate >= today
-            ? total + Number(batch.availableQuantity || 0)
-            : total;
-        }, 0);
-      } else {
-        const giftBatchQuantity = Number(await ProductBatch.sum('availableQuantity', {
-          where: { productId: giftProduct.id },
-        }) || 0);
-        giftAvailableQuantity = getProductAvailableQuantity(
-          giftProduct.stockQuantity,
-          giftBatchQuantity
-        );
-      }
+      const giftBatches = await ProductBatch.findAll({
+        where: {
+          productId: giftProduct.id,
+          companyId,
+          reconciliationStatus: 'VERIFIED',
+          availableQuantity: { [Op.gt]: 0 },
+        },
+        attributes: ['availableQuantity', 'expiryDate'],
+      });
+      giftAvailableQuantity = giftBatches.reduce((total, batch) => {
+        const expiryDate = batch.expiryDate instanceof Date
+          ? batch.expiryDate.toISOString().slice(0, 10)
+          : String(batch.expiryDate || '').slice(0, 10);
+        return !expiryDate || expiryDate >= today
+          ? total + Number(batch.availableQuantity || 0)
+          : total;
+      }, 0);
       if (giftAvailableQuantity < Number(promotion.freeQuantity || 0)) {
         throw new Error('Insufficient stock for the configured gift product');
       }

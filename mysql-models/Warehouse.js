@@ -9,6 +9,10 @@ const Warehouse = sequelize.define(
       primaryKey: true,
       autoIncrement: true,
     },
+    companyId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     name: {
       type: DataTypes.STRING,
       allowNull: false,

@@ -159,6 +159,7 @@ const Product = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: true,
     },
+
   },
   {
     tableName: 'products',

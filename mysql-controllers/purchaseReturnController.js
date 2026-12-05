@@ -12,6 +12,9 @@ const PurchaseReturn = require('../mysql-models/PurchaseReturn');
 const PurchaseReturnItem = require('../mysql-models/PurchaseReturnItem');
 const PurchaseReturnCreditApplication = require('../mysql-models/PurchaseReturnCreditApplication');
 const StockMovement = require('../mysql-models/StockMovement');
+const InventoryMovement = require('../mysql-models/InventoryMovement');
+const CompanyInventorySettings = require('../mysql-models/CompanyInventorySettings');
+const { adjustWarehouseBatchStock } = require('../utils/warehouseInventory');
 const { normalizeProductQuantity } = require('../utils/productQuantity');
 const {
   normalizeInventoryCondition,
@@ -48,6 +51,14 @@ const returnDetailInclude = [
 
 const companyIdFor = (req) => Number(req.user?.companyId);
 const failure = (message, status = 400) => Object.assign(new Error(message), { status });
+const warehouseStockEnabledFor = async (companyId, transaction) => {
+  const settings = await CompanyInventorySettings.findOne({
+    where: { companyId },
+    transaction,
+  });
+  return Boolean(settings?.warehouseStockEnabled);
+};
+
 const getActiveReturnedQuantities = async (purchaseItemIds, transaction) => {
   const rows = await PurchaseReturnItem.findAll({
     where: { purchaseItemId: { [Op.in]: purchaseItemIds } },
@@ -706,6 +717,7 @@ const createPurchaseReturn = async (req, res) => {
     if (!purchase || purchase.paymentStatus === 'Cancelled') {
       throw failure('Eligible purchase invoice not found', 404);
     }
+    const warehouseStockEnabled = await warehouseStockEnabledFor(companyId, transaction);
     const purchaseItems = await PurchaseItem.findAll({
       where: {
         id: { [Op.in]: normalizedItems.map((item) => item.purchaseItemId) },
@@ -802,7 +814,7 @@ const createPurchaseReturn = async (req, res) => {
         availableQuantity,
         -quantity.quantity
       );
-      if (returnCondition === 'GOOD') {
+      if (returnCondition === 'GOOD' && !warehouseStockEnabled) {
         await batch.update(
           {
             availableQuantity: nextStockQuantity,
@@ -814,7 +826,7 @@ const createPurchaseReturn = async (req, res) => {
           { stockQuantity: Number(product.stockQuantity || 0) - quantity.quantity },
           { transaction }
         );
-      } else {
+      } else if (returnCondition !== 'GOOD' && !warehouseStockEnabled) {
         await batch.update(
           { [stockField]: nextStockQuantity },
           { transaction }
@@ -936,20 +948,55 @@ const createPurchaseReturn = async (req, res) => {
     await PurchaseReturnItem.bulkCreate(savedItems, { transaction });
 
     for (const item of itemSnapshots) {
-      await StockMovement.create({
-        warehouseId: purchase.warehouseId || 1,
-        productId: item.productId,
-        batchId: item.productBatchId,
-        movementType: 'PURCHASE_RETURN',
-        quantity: -item.quantity,
-        quantityUnit: item.quantityUnit,
-        referenceType: 'PurchaseReturn',
-        referenceId: String(record.id),
-        notes: item.returnCondition === 'GOOD'
-          ? `Purchase return ${record.returnNumber} for ${purchase.invoiceNumber}`
-          : `${item.returnCondition} purchase return ${record.returnNumber} for ${purchase.invoiceNumber}`,
-        performedBy: req.user.id,
-      }, { transaction });
+      const notes = item.returnCondition === 'GOOD'
+        ? `Purchase return ${record.returnNumber} for ${purchase.invoiceNumber}`
+        : `${item.returnCondition} purchase return ${record.returnNumber} for ${purchase.invoiceNumber}`;
+      if (warehouseStockEnabled) {
+        await adjustWarehouseBatchStock({
+          companyId,
+          warehouseId: purchase.warehouseId || 1,
+          productId: item.productId,
+          productBatchId: item.productBatchId,
+          quantityDelta: -item.quantity,
+          movementType: 'PURCHASE_RETURN',
+          ...(item.returnCondition !== 'GOOD' && {
+            inventoryCondition: item.returnCondition,
+          }),
+          referenceType: 'PurchaseReturn',
+          referenceId: String(record.id),
+          notes,
+          performedBy: req.user.id,
+          transaction,
+        });
+      } else {
+        await StockMovement.create({
+          warehouseId: purchase.warehouseId || 1,
+          productId: item.productId,
+          batchId: item.productBatchId,
+          movementType: 'PURCHASE_RETURN',
+          quantity: -item.quantity,
+          quantityUnit: item.quantityUnit,
+          referenceType: 'PurchaseReturn',
+          referenceId: String(record.id),
+          notes,
+          performedBy: req.user.id,
+        }, { transaction });
+        if (item.returnCondition === 'GOOD') {
+          await InventoryMovement.create({
+            companyId,
+            productId: item.productId,
+            productBatchId: item.productBatchId,
+            movementType: 'PURCHASE_RETURN',
+            quantityDelta: -item.quantity,
+            quantityUnit: item.quantityUnit,
+            referenceType: 'PurchaseReturn',
+            referenceId: String(record.id),
+            idempotencyKey: `purchase-return:${record.id}:${item.purchaseItemId}`,
+            reason: notes,
+            performedBy: req.user.id,
+          }, { transaction });
+        }
+      }
     }
 
     await transaction.commit();
@@ -973,6 +1020,10 @@ const cancelPurchaseReturn = async (req, res) => {
       transaction,
     });
     if (!initialRecord) throw failure('Purchase return not found', 404);
+    const warehouseStockEnabled = await warehouseStockEnabledFor(
+      initialRecord.companyId,
+      transaction
+    );
     const supplier = await Party.findOne({
       where: {
         id: initialRecord.supplierId,
@@ -1047,7 +1098,26 @@ const cancelPurchaseReturn = async (req, res) => {
         batch[stockField],
         Number(item.quantity)
       );
-      if (returnCondition === 'GOOD') {
+      if (warehouseStockEnabled) {
+        await adjustWarehouseBatchStock({
+          companyId: record.companyId,
+          warehouseId: purchase.warehouseId || 1,
+          productId: item.productId,
+          productBatchId: item.productBatchId,
+          quantityDelta: Number(item.quantity),
+          movementType: 'RETURN',
+          ...(returnCondition !== 'GOOD' && {
+            inventoryCondition: returnCondition,
+          }),
+          referenceType: 'PurchaseReturnCancellation',
+          referenceId: String(record.id),
+          notes: returnCondition === 'GOOD'
+            ? `Stock restored for cancelled purchase return ${record.returnNumber}`
+            : `${returnCondition} stock restored for cancelled purchase return ${record.returnNumber}`,
+          performedBy: req.user.id,
+          transaction,
+        });
+      } else if (returnCondition === 'GOOD') {
         await batch.update(
           { availableQuantity: nextQuantity, quantity: nextQuantity },
           { transaction }
@@ -1059,20 +1129,45 @@ const cancelPurchaseReturn = async (req, res) => {
       } else {
         await batch.update({ [stockField]: nextQuantity }, { transaction });
       }
-      await StockMovement.create({
-        warehouseId: purchase.warehouseId || 1,
-        productId: item.productId,
-        batchId: item.productBatchId,
-        movementType: 'PURCHASE_RETURN',
-        quantity: Number(item.quantity),
-        quantityUnit: item.quantityUnit,
-        referenceType: 'PurchaseReturnCancellation',
-        referenceId: String(record.id),
-        notes: returnCondition === 'GOOD'
-          ? `Stock restored for cancelled purchase return ${record.returnNumber}`
-          : `${returnCondition} stock restored for cancelled purchase return ${record.returnNumber}`,
-        performedBy: req.user.id,
-      }, { transaction });
+      if (!warehouseStockEnabled) {
+        await StockMovement.create({
+          warehouseId: purchase.warehouseId || 1,
+          productId: item.productId,
+          batchId: item.productBatchId,
+          movementType: 'PURCHASE_RETURN',
+          quantity: Number(item.quantity),
+          quantityUnit: item.quantityUnit,
+          referenceType: 'PurchaseReturnCancellation',
+          referenceId: String(record.id),
+          notes: returnCondition === 'GOOD'
+            ? `Stock restored for cancelled purchase return ${record.returnNumber}`
+            : `${returnCondition} stock restored for cancelled purchase return ${record.returnNumber}`,
+          performedBy: req.user.id,
+        }, { transaction });
+        if (returnCondition === 'GOOD') {
+          const sourceMovement = await InventoryMovement.findOne({
+            where: {
+              idempotencyKey: `purchase-return:${record.id}:${item.purchaseItemId}`,
+            },
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+          });
+          await InventoryMovement.create({
+            companyId: record.companyId,
+            productId: item.productId,
+            productBatchId: item.productBatchId,
+            movementType: 'REVERSAL',
+            quantityDelta: Number(item.quantity),
+            quantityUnit: item.quantityUnit,
+            referenceType: 'PurchaseReturnCancellation',
+            referenceId: String(record.id),
+            ...(sourceMovement && { reversalOfMovementId: sourceMovement.id }),
+            idempotencyKey: `purchase-return-cancel:${record.id}:${item.purchaseItemId}`,
+            reason: `Stock restored for cancelled purchase return ${record.returnNumber}`,
+            performedBy: req.user.id,
+          }, { transaction });
+        }
+      }
     }
     await record.update({
       status: 'CANCELLED',

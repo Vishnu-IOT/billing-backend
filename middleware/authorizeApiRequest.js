@@ -38,6 +38,7 @@ const pathAction = (path, method) => {
   if (/\/(export|download)([-/]|$)/.test(lowerPath)) return 'export';
   if (/\/print([-/]|$)/.test(lowerPath)) return 'print';
   if (/\/(start)([-/]|$)/.test(lowerPath)) return 'start';
+  if (/\/(complete)([-/]|$)/.test(lowerPath)) return 'complete';
   if (/\/(end|close)([-/]|$)/.test(lowerPath)) return 'close';
   if (/\/convert([-/]|$)/.test(lowerPath)) return 'convert';
   if (/\/verify[-/]/.test(lowerPath)) return 'verify';
@@ -53,7 +54,9 @@ const pathAction = (path, method) => {
 
 const pageForRequest = (pathname, module, action) => {
   if (module === 'products') return /batch/i.test(pathname) ? 'batches' : 'catalog';
-  if (module === 'inventory') return /(adjust|transfer)/i.test(pathname) ? 'adjustments' : 'stock';
+  if (module === 'inventory' && /\/(packing|pack-configurations)(?:\/|$)/i.test(pathname)) return 'production';
+  if (module === 'inventory' && /\/production(?:\/|$)/i.test(pathname)) return 'production';
+  if (module === 'inventory') return /(adjust|transfer|reconciliation)/i.test(pathname) ? 'adjustments' : 'stock';
   if (module === 'reports') return /(gst|tax|gstr|compliance)/i.test(pathname) ? 'tax' : 'business';
   if (module === 'customers' && pathname.startsWith('/api/loyalty/')) return 'loyalty';
   if (module === 'quick-sales') {

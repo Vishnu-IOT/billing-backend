@@ -16,7 +16,8 @@ const controllerPath = path.resolve(
 
 const loadPromotionController = ({
   giftStockQuantity,
-  batches = [],
+  giftBatchQuantity = giftStockQuantity,
+  batches = null,
   sellingPriceType = 'WITHOUT_GST',
   promotionOverride = null,
 }) => {
@@ -54,15 +55,29 @@ const loadPromotionController = ({
     buyQuantity: 2,
     giftQuantity: 1,
   };
-  const giftBatches = giftStockQuantity > 0
+  const giftBatches = giftBatchQuantity > 0
     ? [{
         id: 77,
         productId: giftProduct.id,
         companyId: 1,
-        availableQuantity: giftStockQuantity,
+        reconciliationStatus: 'VERIFIED',
+        availableQuantity: giftBatchQuantity,
         expiryDate: null,
       }]
     : [];
+  const productBatches = batches ?? [{
+    id: 142,
+    productId: product.id,
+    companyId: 1,
+    reconciliationStatus: 'VERIFIED',
+    batchNumber: 'PRODUCT-LOT',
+    availableQuantity: product.stockQuantity,
+    mrp: 150,
+    salePrice: 100,
+    discount: 15,
+    gstPercentage: 0,
+    expiryDate: null,
+  }];
   const dependencies = {
     '../mysql-models/PromotionalOffer': {
       create: async (data) => data,
@@ -76,14 +91,14 @@ const loadPromotionController = ({
     '../mysql-models/Sales-Items': {},
     '../mysql-models/ProductBatch': {
       findByPk: async (id) =>
-        [...batches, ...giftBatches].find((batch) => Number(batch.id) === Number(id)) || null,
+        [...productBatches, ...giftBatches].find((batch) => Number(batch.id) === Number(id)) || null,
       findAll: async ({ where } = {}) => {
         if (where?.id?.[Op.in]) {
-          return [...batches, ...giftBatches].filter((batch) =>
+          return [...productBatches, ...giftBatches].filter((batch) =>
             where.id[Op.in].map(Number).includes(Number(batch.id))
           );
         }
-        return Number(where?.productId) === giftProduct.id ? giftBatches : batches;
+        return Number(where?.productId) === giftProduct.id ? giftBatches : productBatches;
       },
       sum: async () => 0,
     },
@@ -174,15 +189,30 @@ const request = {
   },
 };
 
-test('promotion preview counts an unbatched gift product as available stock', async () => {
-  const { previewPromotion } = loadPromotionController({ giftStockQuantity: 11 });
+test('promotion preview rejects unbatched gift product stock', async () => {
+  const { previewPromotion } = loadPromotionController({
+    giftStockQuantity: 11,
+    giftBatchQuantity: 0,
+  });
   const response = makeResponse();
 
   await previewPromotion(request, response);
 
-  assert.equal(response.statusCode, 200);
-  assert.equal(response.body.data.promotion.giftAvailableQuantity, 11);
-  assert.equal(response.body.data.promotion.freeQuantity, 2);
+  assert.equal(response.statusCode, 400);
+  assert.match(response.body.message, /Insufficient stock for the configured gift product/);
+});
+
+test('promotion preview rejects unbatched qualifying product stock', async () => {
+  const { previewPromotion } = loadPromotionController({
+    giftStockQuantity: 0,
+    batches: [],
+  });
+  const response = makeResponse();
+
+  await previewPromotion(request, response);
+
+  assert.equal(response.statusCode, 400);
+  assert.match(response.body.message, /Insufficient available batch stock/);
 });
 
 test('regular batch scope validation requires the batch to belong to the selected product', async () => {

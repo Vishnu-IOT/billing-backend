@@ -13,13 +13,21 @@ const StockAdjustment = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: false,
     },
+    warehouseId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
+    productBatchId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     adjustmentType: {
       type: DataTypes.ENUM('ADD', 'REMOVE', 'CORRECTION'),
       allowNull: false,
       defaultValue: 'CORRECTION',
     },
     quantity: {
-      type: DataTypes.DECIMAL(10, 2),
+      type: DataTypes.DECIMAL(15, 3),
       allowNull: false,
     },
     reason: {

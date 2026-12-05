@@ -1,12 +1,16 @@
 const Warehouse = require('../mysql-models/Warehouse');
 
+const getCompanyId = (req) => Number(req.user && req.user.companyId);
+const hasCompany = (companyId) => Number.isInteger(companyId) && companyId > 0;
+
 // Ensure at least default warehouse exists
-const ensureDefaultWarehouse = async () => {
-  const count = await Warehouse.count();
+const ensureDefaultWarehouse = async (companyId) => {
+  const count = await Warehouse.count({ where: { companyId } });
   if (count === 0) {
     await Warehouse.create({
+      companyId,
       name: 'Main Warehouse',
-      code: 'WH-MAIN',
+      code: `WH-MAIN-C${companyId}`,
       address: 'Headquarters Godown',
       isDefault: true,
       isActive: true,
@@ -17,8 +21,13 @@ const ensureDefaultWarehouse = async () => {
 // Get all warehouses
 const getWarehouses = async (req, res) => {
   try {
-    await ensureDefaultWarehouse();
+    const companyId = getCompanyId(req);
+    if (!hasCompany(companyId)) {
+      return res.status(401).json({ message: 'A valid authenticated company is required' });
+    }
+    await ensureDefaultWarehouse(companyId);
     const warehouses = await Warehouse.findAll({
+      where: { companyId },
       order: [['isDefault', 'DESC'], ['createdAt', 'ASC']],
     });
     return res.status(200).json({
@@ -33,6 +42,10 @@ const getWarehouses = async (req, res) => {
 // Create a warehouse
 const createWarehouse = async (req, res) => {
   try {
+    const companyId = getCompanyId(req);
+    if (!hasCompany(companyId)) {
+      return res.status(401).json({ message: 'A valid authenticated company is required' });
+    }
     const { name, code, address, phone, isDefault } = req.body;
 
     if (!name || !code) {
@@ -40,10 +53,11 @@ const createWarehouse = async (req, res) => {
     }
 
     if (isDefault) {
-      await Warehouse.update({ isDefault: false }, { where: {} });
+      await Warehouse.update({ isDefault: false }, { where: { companyId } });
     }
 
     const warehouse = await Warehouse.create({
+      companyId,
       name,
       code: code.toUpperCase(),
       address,
@@ -65,16 +79,20 @@ const createWarehouse = async (req, res) => {
 // Update warehouse
 const updateWarehouse = async (req, res) => {
   try {
+    const companyId = getCompanyId(req);
+    if (!hasCompany(companyId)) {
+      return res.status(401).json({ message: 'A valid authenticated company is required' });
+    }
     const { id } = req.params;
     const { name, code, address, phone, isDefault, isActive } = req.body;
 
-    const warehouse = await Warehouse.findByPk(id);
+    const warehouse = await Warehouse.findOne({ where: { id, companyId } });
     if (!warehouse) {
       return res.status(404).json({ message: 'Warehouse not found' });
     }
 
     if (isDefault) {
-      await Warehouse.update({ isDefault: false }, { where: {} });
+      await Warehouse.update({ isDefault: false }, { where: { companyId } });
     }
 
     await warehouse.update({
@@ -99,8 +117,12 @@ const updateWarehouse = async (req, res) => {
 // Delete warehouse
 const deleteWarehouse = async (req, res) => {
   try {
+    const companyId = getCompanyId(req);
+    if (!hasCompany(companyId)) {
+      return res.status(401).json({ message: 'A valid authenticated company is required' });
+    }
     const { id } = req.params;
-    const warehouse = await Warehouse.findByPk(id);
+    const warehouse = await Warehouse.findOne({ where: { id, companyId } });
 
     if (!warehouse) {
       return res.status(404).json({ message: 'Warehouse not found' });

@@ -10,8 +10,8 @@ const controllerPath = path.resolve(
   '../mysql-controllers/salesController.js'
 );
 
-const loadController = () => {
-  const updates = { batch: [], product: [], movements: [] };
+const loadController = ({ warehouseStockEnabled = false } = {}) => {
+  const updates = { batch: [], product: [], movements: [], warehouseAdjustments: [] };
   const transaction = {
     LOCK: { UPDATE: 'UPDATE' },
     finished: false,
@@ -25,6 +25,7 @@ const loadController = () => {
     customerId: null,
     bill_type: 'B2C',
     invoiceNumber: 'POS-5',
+    warehouseId: 4,
   };
   const saleItem = {
     id: 7,
@@ -76,6 +77,11 @@ const loadController = () => {
     '../mysql-models/SalesBill': {
       findOne: async () => sale,
     },
+    '../mysql-models/CompanyInventorySettings': {
+      findOne: async () => warehouseStockEnabled
+        ? { warehouseStockEnabled: true }
+        : null,
+    },
     '../mysql-models/Product': {
       findByPk: async () => product,
     },
@@ -102,6 +108,11 @@ const loadController = () => {
           quantity: batch.quantity + quantity,
         });
         return batch;
+      },
+    },
+    '../utils/warehouseInventory': {
+      adjustWarehouseBatchStock: async (adjustment) => {
+        updates.warehouseAdjustments.push(adjustment);
       },
     },
     '../utils/salesReturnCredits': {
@@ -194,4 +205,50 @@ test('good B2C returns keep using the existing saleable stock path', async () =>
   assert.equal(batch.damagedQuantity, 0);
   assert.equal(product.stockQuantity, 11);
   assert.equal(updates.product.length, 1);
+});
+
+test('warehouse B2C returns restore the original warehouse batch and condition balance', async () => {
+  const { controller, updates, batch, product, transaction } = loadController({
+    warehouseStockEnabled: true,
+  });
+  const res = response();
+
+  await controller.createSalesReturn(makeRequest('DAMAGED'), res);
+
+  assert.equal(res.statusCode, 201, JSON.stringify(res.body));
+  assert.equal(transaction.finished, 'commit');
+  assert.equal(updates.batch.length, 0);
+  assert.equal(updates.product.length, 0);
+  assert.equal(updates.movements.length, 0);
+  assert.equal(batch.damagedQuantity, 0);
+  assert.equal(product.stockQuantity, 10);
+  assert.equal(updates.warehouseAdjustments.length, 1);
+  assert.equal(updates.warehouseAdjustments[0].warehouseId, 4);
+  assert.equal(updates.warehouseAdjustments[0].productBatchId, 8);
+  assert.equal(updates.warehouseAdjustments[0].inventoryCondition, 'DAMAGED');
+  assert.equal(updates.warehouseAdjustments[0].quantityDelta, 1);
+  assert.equal(updates.warehouseAdjustments[0].referenceType, 'SalesReturn');
+});
+
+test('warehouse GOOD B2C returns restore saleable stock to the original batch and warehouse', async () => {
+  const { controller, updates, batch, product, transaction } = loadController({
+    warehouseStockEnabled: true,
+  });
+  const res = response();
+
+  await controller.createSalesReturn(makeRequest('GOOD'), res);
+
+  assert.equal(res.statusCode, 201);
+  assert.equal(transaction.finished, 'commit');
+  assert.equal(updates.batch.length, 0);
+  assert.equal(updates.product.length, 0);
+  assert.equal(updates.movements.length, 0);
+  assert.equal(batch.availableQuantity, 10);
+  assert.equal(product.stockQuantity, 10);
+  assert.equal(updates.warehouseAdjustments[0].warehouseId, 4);
+  assert.equal(updates.warehouseAdjustments[0].productBatchId, 8);
+  assert.equal(updates.warehouseAdjustments[0].quantityDelta, 1);
+  assert.equal(updates.warehouseAdjustments[0].movementType, 'RETURN');
+  assert.equal(updates.warehouseAdjustments[0].inventoryCondition, undefined);
+  assert.equal(res.body.data.stockQuantity, 11);
 });

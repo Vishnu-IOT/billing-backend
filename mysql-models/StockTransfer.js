@@ -9,6 +9,10 @@ const StockTransfer = sequelize.define(
       primaryKey: true,
       autoIncrement: true,
     },
+    companyId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     transferNumber: {
       type: DataTypes.STRING,
       allowNull: false,

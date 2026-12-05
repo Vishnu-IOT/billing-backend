@@ -63,6 +63,12 @@ const QuickSaleAlias = sequelize.define(
       references: { model: 'product_batches', key: 'id' },
       onDelete: 'RESTRICT',
     },
+    linkedWarehouseId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: { model: 'warehouses', key: 'id' },
+      onDelete: 'RESTRICT',
+    },
     linkedQuantity: {
       type: DataTypes.DECIMAL(15, 3),
       allowNull: false,

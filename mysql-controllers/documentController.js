@@ -6,6 +6,7 @@ const Sale = require('../mysql-models/SalesBill');
 const SalesItem = require('../mysql-models/Sales-Items');
 const Purchase = require('../mysql-models/PurchaseBill');
 const PurchaseItem = require('../mysql-models/Purchase-Items');
+const CompanyInventorySettings = require('../mysql-models/CompanyInventorySettings');
 const InvoiceSettings = require('../mysql-models/Invoice_Settings');
 const AppSettings = require('../mysql-models/AppSettings');
 const sequelize = require('../config/sqldb');
@@ -15,6 +16,25 @@ const {
   calculateInvoiceTotals,
 } = require('../utils/productMargin');
 const { normalizeProductQuantity } = require('../utils/productQuantity');
+
+const rejectLegacyDocumentStockMutation = async (companyId, transaction) => {
+  const companyKey = Number(companyId);
+  if (!Number.isInteger(companyKey) || companyKey <= 0) {
+    throw Object.assign(new Error('A valid authenticated company is required'), {
+      status: 401,
+    });
+  }
+  const settings = await CompanyInventorySettings.findOne({
+    where: { companyId: companyKey },
+    transaction,
+  });
+  if (settings?.warehouseStockEnabled) {
+    throw Object.assign(
+      new Error('Stock-affecting documents are not yet integrated with warehouse inventory'),
+      { status: 409 }
+    );
+  }
+};
 
 // Mirrors salesController.js's formatFinancialYear exactly — kept in sync so a
 // converted invoice's number looks identical to a normally-created one.
@@ -232,6 +252,16 @@ const addDocument = async (req, res) => {
 
     // Frontend sends 'CREDIT_NOTE'/'DEBIT_NOTE' (uppercase); normalize once for all comparisons
     const normalizedType = (documentType || '').toUpperCase();
+    if (
+      ['CREDIT_NOTE', 'DEBIT_NOTE'].includes(normalizedType) &&
+      Array.isArray(items) &&
+      items.some((item) => item.productId)
+    ) {
+      await rejectLegacyDocumentStockMutation(
+        Number(req.user?.companyId || companyId),
+        transaction
+      );
+    }
 
     // Frontend's totals payload uses baseRate/tax/global_discount_amount — accept either naming
     const resolvedDiscount = discount ?? req.body.global_discount_amount ?? 0;
@@ -311,7 +341,10 @@ const addDocument = async (req, res) => {
     return res.status(201).json({ success: true, data: doc });
   } catch (error) {
     await transaction.rollback();
-    return res.status(error.code === 'INVALID_PRODUCT_QUANTITY' ? 400 : 500).json({ message: error.message });
+    return res.status(
+      error.status ||
+      (error.code === 'INVALID_PRODUCT_QUANTITY' ? 400 : 500)
+    ).json({ message: error.message });
   }
 };
 
@@ -354,6 +387,15 @@ const updateDocument = async (req, res) => {
     const oldNormalizedType = (doc.documentType || '').toUpperCase();
     const newNormalizedType = (documentType || doc.documentType || '').toUpperCase();
     const isStockDoc = (t) => t === 'CREDIT_NOTE' || t === 'DEBIT_NOTE';
+    if (
+      items &&
+      (isStockDoc(oldNormalizedType) || isStockDoc(newNormalizedType))
+    ) {
+      await rejectLegacyDocumentStockMutation(
+        Number(req.user?.companyId || doc.companyId),
+        transaction
+      );
+    }
 
     if (items) {
       // 1) Reverse whatever stock effect the OLD items caused, before they're replaced
@@ -434,7 +476,10 @@ const updateDocument = async (req, res) => {
     return res.status(200).json({ success: true, message: 'Document updated successfully' });
   } catch (error) {
     await transaction.rollback();
-    return res.status(error.code === 'INVALID_PRODUCT_QUANTITY' ? 400 : 500).json({ message: error.message });
+    return res.status(
+      error.status ||
+      (error.code === 'INVALID_PRODUCT_QUANTITY' ? 400 : 500)
+    ).json({ message: error.message });
   }
 };
 
@@ -453,7 +498,17 @@ const deleteDocument = async (req, res) => {
     }
 
     const normalizedType = (doc.documentType || '').toUpperCase();
+    if ((doc.items || []).some((item) => item.productId)) {
+      await rejectLegacyDocumentStockMutation(
+        Number(req.user?.companyId || doc.companyId),
+        transaction
+      );
+    }
     if (normalizedType === 'CREDIT_NOTE' || normalizedType === 'DEBIT_NOTE') {
+      await rejectLegacyDocumentStockMutation(
+        Number(req.user?.companyId || doc.companyId),
+        transaction
+      );
       for (const item of doc.items || []) {
         if (!item.productId) continue;
         const product = await Product.findByPk(item.productId, { transaction });
@@ -481,15 +536,23 @@ const deleteDocument = async (req, res) => {
     return res.status(200).json({ success: true, message: 'Document deleted successfully' });
   } catch (error) {
     await transaction.rollback();
-    return res.status(error.code === 'INVALID_PRODUCT_QUANTITY' ? 400 : 500).json({ message: error.message });
+    return res.status(
+      error.status ||
+      (error.code === 'INVALID_PRODUCT_QUANTITY' ? 400 : 500)
+    ).json({ message: error.message });
   }
 };
 
 const convertDocumentToInvoice = async (req, res) => {
+  const companyId = Number(req.user?.companyId);
+  if (!Number.isInteger(companyId) || companyId <= 0) {
+    return res.status(401).json({ message: 'A valid authenticated company is required' });
+  }
   const transaction = await sequelize.transaction();
   try {
     const { id } = req.params;
-    const doc = await Document.findByPk(id, {
+    const doc = await Document.findOne({
+      where: { id, companyId },
       include: [{ model: DocumentItem, as: 'items' }],
       transaction,
     });
@@ -500,11 +563,19 @@ const convertDocumentToInvoice = async (req, res) => {
     }
 
     const normalizedType = (doc.documentType || '').toUpperCase();
+    if ((doc.items || []).some((item) => item.productId)) {
+      await rejectLegacyDocumentStockMutation(
+        doc.companyId,
+        transaction
+      );
+    }
+    const documentCompanyId = doc.companyId || companyId;
 
     // ── Purchase Order → Purchase Bill (goods received into inventory) ──
     if (normalizedType === 'PURCHASE_ORDER') {
       const newPurchase = await Purchase.create(
         {
+          companyId: documentCompanyId,
           // Supplier's real invoice number isn't known yet at PO-conversion
           // time — placeholder derived from the PO's own number, editable
           // afterward through the normal Purchase edit flow.
@@ -581,18 +652,17 @@ const convertDocumentToInvoice = async (req, res) => {
     }
 
     // ── Quotation / Proforma / Sales Order → Sale Invoice ──
-    const companyId = doc.companyId || 1;
-    const appSettings = await AppSettings.findOne({ where: { companyId }, transaction });
+    const appSettings = await AppSettings.findOne({ where: { companyId: documentCompanyId }, transaction });
 
     let invoiceSettings = await InvoiceSettings.findOne({
-      where: { companyId },
+      where: { companyId: documentCompanyId },
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
     if (!invoiceSettings) {
       invoiceSettings = await InvoiceSettings.create(
         {
-          companyId,
+          companyId: documentCompanyId,
           invoice_prefix: appSettings?.invoicePrefix || 'INV',
           next_sequence_no: Number(appSettings?.invoiceStartingNumber || 1),
         },
@@ -615,6 +685,7 @@ const convertDocumentToInvoice = async (req, res) => {
 
     const newSale = await Sale.create(
       {
+        companyId: documentCompanyId,
         invoiceNumber, partyId: doc.partyId, baseRate: doc.subTotal,
         tax: doc.taxAmount, global_discount_amount: doc.discount,
         totalAmount: doc.totalAmount, paymentStatus: 'Unpaid',
@@ -684,7 +755,7 @@ const convertDocumentToInvoice = async (req, res) => {
     return res.status(200).json({ message: 'Document converted to Invoice successfully', invoice: newSale });
   } catch (error) {
     await transaction.rollback();
-    return res.status(500).json({ message: error.message });
+    return res.status(error.status || 500).json({ message: error.message });
   }
 };
 

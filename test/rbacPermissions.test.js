@@ -50,6 +50,49 @@ test('fixed roles have only their intended permission sets', () => {
 });
 
 test('API access mappings distinguish catalog, stock-batch, and POS permissions', () => {
+  assert.equal(
+    accessForRequest(requestFor('GET', '/api/inventory/warehouse-stock/status')),
+    'inventory.stock.view'
+  );
+  assert.equal(
+    accessForRequest(requestFor('PUT', '/api/inventory/warehouse-stock/settings')),
+    'inventory.stock.edit'
+  );
+  assert.equal(
+    accessForRequest(requestFor('GET', '/api/inventory/warehouse-stock/adjustments')),
+    'inventory.adjustments.view'
+  );
+  assert.equal(
+    accessForRequest(requestFor('POST', '/api/inventory/warehouse-stock/adjustments')),
+    'inventory.adjustments.create'
+  );
+  assert.equal(
+    accessForRequest(requestFor('GET', '/api/inventory/production/recipes')),
+    'inventory.production.view'
+  );
+  assert.equal(
+    accessForRequest(requestFor('POST', '/api/inventory/production/recipes')),
+    'inventory.production.create'
+  );
+  assert.equal(
+    accessForRequest(requestFor('POST', '/api/inventory/production/orders/8/start')),
+    'inventory.production.start'
+  );
+  assert.equal(
+    accessForRequest(requestFor('POST', '/api/inventory/production/orders/8/complete')),
+    'inventory.production.complete'
+  );
+  assert.equal(
+    accessForRequest(requestFor('POST', '/api/inventory/production/orders/8/cancel')),
+    'inventory.production.cancel'
+  );
+  assert.equal(
+    accessForRequest(requestFor(
+      'POST',
+      '/api/inventory/warehouse-stock/reconciliation/8/approve'
+    )),
+    'inventory.adjustments.approve'
+  );
   assert.deepEqual(
     accessForRequest(requestFor('GET', '/api/qz/signing-config')),
     {

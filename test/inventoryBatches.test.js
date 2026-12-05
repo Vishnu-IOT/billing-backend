@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 const path = require('node:path');
+const { Op } = require('sequelize');
 
 const makeBatch = (id, availableQuantity) => ({
   id,
@@ -177,6 +178,70 @@ test('FIFO promotion eligibility includes only batches covering all paid units',
       paidQuantity: 7,
       transaction,
     }), []);
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[utilityPath];
+  }
+});
+
+test('sales allocate available pending and verified batches but skip archived batches', async () => {
+  const pendingBatch = {
+    ...makeBatch(1, 10),
+    productId: 12,
+    companyId: 7,
+    reconciliationStatus: 'PENDING',
+  };
+  const verifiedBatch = {
+    ...makeBatch(2, 5),
+    productId: 12,
+    companyId: 7,
+    reconciliationStatus: 'VERIFIED',
+  };
+  const archivedBatch = {
+    ...makeBatch(3, 50),
+    productId: 12,
+    companyId: 7,
+    reconciliationStatus: 'ARCHIVED',
+  };
+  const batches = [pendingBatch, verifiedBatch, archivedBatch];
+  const originalLoad = Module._load;
+  const utilityPath = path.resolve(__dirname, '../utils/inventoryBatches.js');
+  delete require.cache[utilityPath];
+  Module._load = function loadSaleableBatches(request, parent, isMain) {
+    if (
+      request === '../mysql-models/ProductBatch' &&
+      parent?.filename === utilityPath
+    ) {
+      return {
+        findAll: async ({ where }) => batches.filter(
+          (batch) => batch.reconciliationStatus !== where.reconciliationStatus[Op.ne]
+        ),
+      };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const { allocateBatchStock } = require('../utils/inventoryBatches');
+    const allocations = await allocateBatchStock({
+      productId: 12,
+      totalQuantity: 12,
+      paidQuantity: 12,
+      requireBatchStock: true,
+      companyId: 7,
+      transaction: { LOCK: { UPDATE: 'UPDATE' } },
+    });
+
+    assert.deepEqual(
+      allocations.map(({ batch, quantity }) => ({ batchId: batch.id, quantity })),
+      [
+        { batchId: 1, quantity: 10 },
+        { batchId: 2, quantity: 2 },
+      ],
+    );
+    assert.equal(pendingBatch.availableQuantity, 0);
+    assert.equal(verifiedBatch.availableQuantity, 3);
+    assert.equal(archivedBatch.availableQuantity, 50);
   } finally {
     Module._load = originalLoad;
     delete require.cache[utilityPath];
@@ -393,7 +458,7 @@ test('POS allocations are company-scoped, batch-only, and limited to the selecte
   }
 });
 
-test('sales fill a product-stock remainder after using available batches FIFO', async () => {
+test('sales reject unbatched remainders after available batches are depleted', async () => {
   const batches = [makeBatch(1, 2)];
   const originalLoad = Module._load;
   const utilityPath = path.resolve(__dirname, '../utils/inventoryBatches.js');
@@ -410,33 +475,25 @@ test('sales fill a product-stock remainder after using available batches FIFO', 
 
   try {
     const { allocateBatchStock } = require('../utils/inventoryBatches');
-    const allocations = await allocateBatchStock({
-      productId: 12,
-      totalQuantity: 4,
-      paidQuantity: 4,
-      allowUnbatchedStock: true,
-      unbatchedStockQuantity: 11,
-      transaction: { LOCK: { UPDATE: 'UPDATE' } },
-    });
-
-    assert.deepEqual(
-      allocations.map(({ batch, quantity }) => ({
-        batchId: batch?.id || null,
-        quantity,
-      })),
-      [
-        { batchId: 1, quantity: 2 },
-        { batchId: null, quantity: 2 },
-      ],
+    await assert.rejects(
+      allocateBatchStock({
+        productId: 12,
+        totalQuantity: 4,
+        paidQuantity: 4,
+        allowUnbatchedStock: true,
+        unbatchedStockQuantity: 11,
+        transaction: { LOCK: { UPDATE: 'UPDATE' } },
+      }),
+      /Insufficient available batch stock/,
     );
-    assert.equal(batches[0].availableQuantity, 0);
+    assert.equal(batches[0].availableQuantity, 2);
   } finally {
     Module._load = originalLoad;
     delete require.cache[utilityPath];
   }
 });
 
-test('sale can use product stock when no batch records exist', async () => {
+test('sales reject product stock when no available batch records exist', async () => {
   const originalLoad = Module._load;
   const utilityPath = path.resolve(__dirname, '../utils/inventoryBatches.js');
   delete require.cache[utilityPath];
@@ -455,28 +512,24 @@ test('sale can use product stock when no batch records exist', async () => {
 
   try {
     const { allocateBatchStock } = require('../utils/inventoryBatches');
-    const allocations = await allocateBatchStock({
-      productId: 12,
-      totalQuantity: 3,
-      paidQuantity: 3,
-      allowUnbatchedStock: true,
-      unbatchedStockQuantity: 5,
-      transaction: { LOCK: { UPDATE: 'UPDATE' } },
-    });
-
-    assert.deepEqual(allocations, [{
-      batch: null,
-      quantity: 3,
-      paidQuantity: 3,
-      freeQuantity: 0,
-    }]);
+    await assert.rejects(
+      allocateBatchStock({
+        productId: 12,
+        totalQuantity: 3,
+        paidQuantity: 3,
+        allowUnbatchedStock: true,
+        unbatchedStockQuantity: 5,
+        transaction: { LOCK: { UPDATE: 'UPDATE' } },
+      }),
+      /Insufficient available batch stock/,
+    );
   } finally {
     Module._load = originalLoad;
     delete require.cache[utilityPath];
   }
 });
 
-test('unbatched sales cannot exceed product-level stock', async () => {
+test('sales do not use unbatched product-level stock', async () => {
   const originalLoad = Module._load;
   const utilityPath = path.resolve(__dirname, '../utils/inventoryBatches.js');
   delete require.cache[utilityPath];
@@ -504,7 +557,7 @@ test('unbatched sales cannot exceed product-level stock', async () => {
         unbatchedStockQuantity: 2,
         transaction: { LOCK: { UPDATE: 'UPDATE' } },
       }),
-      /Insufficient .* stock/,
+      /Insufficient available batch stock/,
     );
   } finally {
     Module._load = originalLoad;
@@ -512,7 +565,7 @@ test('unbatched sales cannot exceed product-level stock', async () => {
   }
 });
 
-test('POS product-stock allocation ignores batch balances and preserves batch stock', async () => {
+test('POS rejects product-stock-only allocation and preserves batch stock', async () => {
   const batch = makeBatch(8, 1);
   const originalLoad = Module._load;
   const utilityPath = path.resolve(__dirname, '../utils/inventoryBatches.js');
@@ -533,23 +586,19 @@ test('POS product-stock allocation ignores batch balances and preserves batch st
 
   try {
     const { allocateBatchStock } = require('../utils/inventoryBatches');
-    const allocations = await allocateBatchStock({
-      productId: 12,
-      totalQuantity: 3,
-      paidQuantity: 3,
-      manualBatchId: 8,
-      manualAllocations: [{ batchId: 8, quantity: 3 }],
-      useProductStockOnly: true,
-      unbatchedStockQuantity: 10,
-      transaction: { LOCK: { UPDATE: 'UPDATE' } },
-    });
-
-    assert.deepEqual(allocations, [{
-      batch: null,
-      quantity: 3,
-      paidQuantity: 3,
-      freeQuantity: 0,
-    }]);
+    await assert.rejects(
+      allocateBatchStock({
+        productId: 12,
+        totalQuantity: 3,
+        paidQuantity: 3,
+        manualBatchId: 8,
+        manualAllocations: [{ batchId: 8, quantity: 3 }],
+        useProductStockOnly: true,
+        unbatchedStockQuantity: 10,
+        transaction: { LOCK: { UPDATE: 'UPDATE' } },
+      }),
+      /Unbatched stock is unavailable/,
+    );
     assert.equal(batch.availableQuantity, 1);
     await assert.rejects(
       allocateBatchStock({
@@ -560,7 +609,7 @@ test('POS product-stock allocation ignores batch balances and preserves batch st
         unbatchedStockQuantity: 10,
         transaction: { LOCK: { UPDATE: 'UPDATE' } },
       }),
-      /Insufficient product stock/,
+      /Unbatched stock is unavailable/,
     );
   } finally {
     Module._load = originalLoad;
@@ -568,7 +617,7 @@ test('POS product-stock allocation ignores batch balances and preserves batch st
   }
 });
 
-test('sales can use product stock left after existing batches are depleted', async () => {
+test('sales reject product stock after existing batches are depleted', async () => {
   const originalLoad = Module._load;
   const utilityPath = path.resolve(__dirname, '../utils/inventoryBatches.js');
   delete require.cache[utilityPath];
@@ -587,20 +636,76 @@ test('sales can use product stock left after existing batches are depleted', asy
 
   try {
     const { allocateBatchStock } = require('../utils/inventoryBatches');
+    await assert.rejects(
+      allocateBatchStock({
+        productId: 12,
+        totalQuantity: 1,
+        paidQuantity: 1,
+        allowUnbatchedStock: true,
+        unbatchedStockQuantity: 5,
+        transaction: { LOCK: { UPDATE: 'UPDATE' } },
+      }),
+      /Insufficient available batch stock/,
+    );
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[utilityPath];
+  }
+});
+
+test('warehouse sales allocate available batches and ignore unbatched warehouse balances', async () => {
+  const batches = [makeBatch(1, 10), makeBatch(2, 10)];
+  const balances = [
+    { productBatchId: 2, stockKey: 'BATCH:2', availableQuantity: 3 },
+    { productBatchId: null, stockKey: 'UNBATCHED', availableQuantity: 2 },
+  ];
+  const originalLoad = Module._load;
+  const utilityPath = path.resolve(__dirname, '../utils/inventoryBatches.js');
+  delete require.cache[utilityPath];
+  Module._load = function loadWarehouseStock(request, parent, isMain) {
+    if (parent?.filename === utilityPath && request === '../mysql-models/ProductBatch') {
+      return { findAll: async () => batches };
+    }
+    if (parent?.filename === utilityPath && request === '../mysql-models/WarehouseStockBalance') {
+      return { findAll: async () => balances };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const { allocateBatchStock } = require('../utils/inventoryBatches');
     const allocations = await allocateBatchStock({
       productId: 12,
-      totalQuantity: 1,
-      paidQuantity: 1,
+      totalQuantity: 3,
+      paidQuantity: 3,
       allowUnbatchedStock: true,
-      unbatchedStockQuantity: 5,
+      warehouseStockOnly: true,
+      warehouseId: 8,
+      companyId: 7,
       transaction: { LOCK: { UPDATE: 'UPDATE' } },
     });
-    assert.deepEqual(allocations, [{
-      batch: null,
-      quantity: 1,
-      paidQuantity: 1,
-      freeQuantity: 0,
-    }]);
+
+    assert.deepEqual(
+      allocations.map(({ batch, quantity }) => ({
+        batchId: batch?.id || null,
+        quantity,
+      })),
+      [{ batchId: 2, quantity: 3 }]
+    );
+    assert.equal(batches[1].availableQuantity, 10);
+    await assert.rejects(
+      allocateBatchStock({
+        productId: 12,
+        totalQuantity: 4,
+        paidQuantity: 4,
+        allowUnbatchedStock: true,
+        warehouseStockOnly: true,
+        warehouseId: 8,
+        companyId: 7,
+        transaction: { LOCK: { UPDATE: 'UPDATE' } },
+      }),
+      /Insufficient available batch stock/,
+    );
   } finally {
     Module._load = originalLoad;
     delete require.cache[utilityPath];

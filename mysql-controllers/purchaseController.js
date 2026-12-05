@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const sequelize = require('../config/sqldb');
 const PurchaseItem = require('../mysql-models/Purchase-Items');
 const SalesItem = require('../mysql-models/Sales-Items');
@@ -8,7 +9,11 @@ const Party = require('../mysql-models/Party');
 const Company = require('../mysql-models/Company');
 const CompanyFinancials = require('../mysql-models/Company_Financials');
 const StockMovement = require('../mysql-models/StockMovement');
+const InventoryMovement = require('../mysql-models/InventoryMovement');
 const ProductBatch = require('../mysql-models/ProductBatch');
+const Warehouse = require('../mysql-models/Warehouse');
+const CompanyInventorySettings = require('../mysql-models/CompanyInventorySettings');
+const { adjustWarehouseBatchStock } = require('../utils/warehouseInventory');
 const { Op } = require('sequelize');
 const { dateOnlyRange, indiaMonthRange } = require('../utils/inclusiveDateRange');
 const {
@@ -29,6 +34,14 @@ const {
   capturePurchaseGstSnapshot,
   stateCode,
 } = require('../utils/gstReportSnapshots');
+
+const warehouseStockEnabledFor = async (companyId, transaction) => {
+  const settings = await CompanyInventorySettings.findOne({
+    where: { companyId },
+    transaction,
+  });
+  return Boolean(settings?.warehouseStockEnabled);
+};
 
 const resolvePurchaseTaxContext = async ({
   partyId,
@@ -568,6 +581,30 @@ const createPurchase = async (req, res) => {
     if (!company) {
       throw Object.assign(new Error('Company not found'), { status: 400 });
     }
+    const inventorySettings = await CompanyInventorySettings.findOne({
+      where: { companyId },
+      transaction,
+    });
+    const warehouseStockEnabled = Boolean(
+      inventorySettings && inventorySettings.warehouseStockEnabled
+    );
+    let purchaseWarehouseId = Number(req.body.warehouseId) || 1;
+    if (warehouseStockEnabled) {
+      const warehouse = await Warehouse.findOne({
+        where: {
+          ...(req.body.warehouseId ? { id: Number(req.body.warehouseId) } : {}),
+          companyId,
+          isActive: true,
+        },
+        order: [['isDefault', 'DESC'], ['id', 'ASC']],
+        transaction,
+        lock: transaction.LOCK && transaction.LOCK.UPDATE,
+      });
+      if (!warehouse) {
+        throw Object.assign(new Error('Select an active warehouse belonging to this company'), { status: 400 });
+      }
+      purchaseWarehouseId = Number(warehouse.id);
+    }
     const selectedParty = await Party.findOne({
       where: { id: partyId, companyId },
       transaction,
@@ -614,7 +651,7 @@ const createPurchase = async (req, res) => {
         purchaseDate,
         po_number,
         eway_bill,
-        warehouseId: req.body.warehouseId || 1,
+        warehouseId: purchaseWarehouseId,
       },
       { transaction }
     );
@@ -667,21 +704,55 @@ const createPurchase = async (req, res) => {
         companyId,
         transaction,
       });
-      await product.increment('stockQuantity', { by: totalQuantity, transaction });
-      await StockMovement.create(
-        {
-          warehouseId: req.body.warehouseId || 1,
+      if (warehouseStockEnabled) {
+        await batch.update(
+          { availableQuantity: 0, quantity: 0 },
+          { transaction }
+        );
+        await adjustWarehouseBatchStock({
+          companyId,
+          warehouseId: purchaseWarehouseId,
           productId: product.id,
-          batchId: batch.id,
+          productBatchId: batch.id,
+          quantityDelta: totalQuantity,
           movementType: 'PURCHASE',
-          quantity: totalQuantity,
-          quantityUnit: normalizedQuantity.quantityUnit,
           referenceType: 'PurchaseBill',
           referenceId: String(invoice.id),
           notes: `Purchase Bill #${invoiceNumber}`,
-        },
-        { transaction }
-      );
+          performedBy: req.user?.id,
+          transaction,
+        });
+      } else {
+        await product.increment('stockQuantity', { by: totalQuantity, transaction });
+        await StockMovement.create(
+          {
+            companyId,
+            warehouseId: purchaseWarehouseId,
+            productId: product.id,
+            batchId: batch.id,
+            movementType: 'PURCHASE',
+            quantity: totalQuantity,
+            quantityUnit: normalizedQuantity.quantityUnit,
+            referenceType: 'PurchaseBill',
+            referenceId: String(invoice.id),
+            notes: `Purchase Bill #${invoiceNumber}`,
+          },
+          { transaction }
+        );
+        await InventoryMovement.create({
+          companyId,
+          productId: product.id,
+          productBatchId: batch.id,
+          movementType: 'PURCHASE_RECEIPT',
+          quantityDelta: totalQuantity,
+          quantityUnit: normalizedQuantity.quantityUnit,
+          referenceType: 'PurchaseBill',
+          referenceId: String(invoice.id),
+          idempotencyKey: `purchase:${invoice.id}:receipt:${batch.id}`,
+          reason: `Purchase Bill #${invoiceNumber}`,
+          performedBy: req.user?.id || null,
+        }, { transaction });
+      }
       lineItems.push({ item, product, pricing, paidQuantity, freeQuantity, totalQuantity, batch });
     }
 
@@ -787,6 +858,7 @@ const updatePurchaseById = async (req, res) => {
       reverseCharge,
       reverseChargeAmount,
       itcEligible,
+      warehouseId,
     } = req.body;
 
     const invoice = await Purchase.findOne({
@@ -798,6 +870,41 @@ const updatePurchaseById = async (req, res) => {
     if (!invoice) {
       await transaction.rollback();
       return res.status(404).json({ message: 'Purchase not found' });
+    }
+    const warehouseStockEnabled = await warehouseStockEnabledFor(
+      invoice.companyId,
+      transaction
+    );
+    let purchaseWarehouseId = Number(invoice.warehouseId) || 1;
+    if (warehouseStockEnabled) {
+      const hasSelectedWarehouse = warehouseId !== undefined &&
+        warehouseId !== null &&
+        warehouseId !== '';
+      const selectedWarehouseId = hasSelectedWarehouse
+        ? Number(warehouseId)
+        : purchaseWarehouseId;
+      if (!Number.isInteger(selectedWarehouseId) || selectedWarehouseId <= 0) {
+        throw Object.assign(
+          new Error('Select an active warehouse belonging to this company'),
+          { status: 400 }
+        );
+      }
+      const warehouse = await Warehouse.findOne({
+        where: {
+          id: selectedWarehouseId,
+          companyId: invoice.companyId,
+          isActive: true,
+        },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!warehouse) {
+        throw Object.assign(
+          new Error('Select an active warehouse belonging to this company'),
+          { status: 400 }
+        );
+      }
+      purchaseWarehouseId = Number(warehouse.id);
     }
     const PurchaseReturn = require('../mysql-models/PurchaseReturn');
     if (await PurchaseReturn.count({ where: { purchaseId: invoice.id }, transaction })) {
@@ -929,6 +1036,12 @@ const updatePurchaseById = async (req, res) => {
         lock: transaction.LOCK.UPDATE,
       });
 
+      if (!product && warehouseStockEnabled) {
+        throw Object.assign(
+          new Error(`Product not found: ${item.productId}`),
+          { status: 409 }
+        );
+      }
       if (product) {
         const receivedQuantity = Number(
           item.totalQuantity ??
@@ -939,19 +1052,36 @@ const updatePurchaseById = async (req, res) => {
           const previous = previousBatchQuantities.get(batchId) || {
             quantity: 0,
             freeQuantity: 0,
+            quantityUnit: item.quantityUnit || product.baseUnit || 'PCS',
           };
           previous.quantity += receivedQuantity;
           previous.freeQuantity += Number(item.freeQuantity || 0);
           previousBatchQuantities.set(batchId, previous);
         }
-        const stock = Number(product.stockQuantity || 0) - receivedQuantity;
-        await product.update(
-          {
-            stockQuantity: stock,
-          },
-          { transaction }
-        );
-        if (item.quantityUnit === 'KG' || product.unitType === 'WEIGHT') {
+        if (warehouseStockEnabled && receivedQuantity > 0) {
+          await adjustWarehouseBatchStock({
+            companyId: invoice.companyId,
+            warehouseId: invoice.warehouseId || 1,
+            productId: product.id,
+            productBatchId: item.productBatchId || null,
+            quantityDelta: -receivedQuantity,
+            movementType: 'PURCHASE_RETURN',
+            referenceType: 'PurchaseBillEditReversal',
+            referenceId: String(invoice.id),
+            notes: `Purchase Bill edit reversal #${invoice.invoiceNumber}`,
+            performedBy: req.user?.id,
+            transaction,
+          });
+        } else if (!warehouseStockEnabled) {
+          const stock = Number(product.stockQuantity || 0) - receivedQuantity;
+          await product.update(
+            {
+              stockQuantity: stock,
+            },
+            { transaction }
+          );
+        }
+        if (!warehouseStockEnabled && (item.quantityUnit === 'KG' || product.unitType === 'WEIGHT')) {
           await StockMovement.create(
             {
               warehouseId: invoice.warehouseId || 1,
@@ -1041,6 +1171,12 @@ const updatePurchaseById = async (req, res) => {
           companyId,
           transaction,
         });
+        if (warehouseStockEnabled) {
+          await batch.update(
+            { availableQuantity: 0, quantity: 0 },
+            { transaction }
+          );
+        }
         createdBatchIds.add(Number(batch.id));
       }
 
@@ -1049,6 +1185,7 @@ const updatePurchaseById = async (req, res) => {
       const next = nextBatchQuantities.get(batchId) || {
         quantity: 0,
         freeQuantity: 0,
+        quantityUnit: paidQuantity.quantityUnit,
       };
       next.quantity += totalQuantity;
       next.freeQuantity += freeQuantity;
@@ -1091,15 +1228,30 @@ const updatePurchaseById = async (req, res) => {
       // if (product.stockQuantity > item.quantity) {
       //   throw new Error(`Insufficient stock for ${product.name}`);
       // }
-      const stock = Number(product.stockQuantity || 0) + totalQuantity;
-      // reduce stock again
-      await product.update(
-        {
-          stockQuantity: stock,
-        },
-        { transaction }
-      );
-      if (product.unitType === 'WEIGHT') {
+      if (warehouseStockEnabled) {
+        await adjustWarehouseBatchStock({
+          companyId: invoice.companyId,
+          warehouseId: purchaseWarehouseId,
+          productId: product.id,
+          productBatchId: batch.id,
+          quantityDelta: totalQuantity,
+          movementType: 'PURCHASE',
+          referenceType: 'PurchaseBill',
+          referenceId: String(invoice.id),
+          notes: `Purchase Bill #${invoice.invoiceNumber}`,
+          performedBy: req.user?.id,
+          transaction,
+        });
+      } else {
+        const stock = Number(product.stockQuantity || 0) + totalQuantity;
+        await product.update(
+          {
+            stockQuantity: stock,
+          },
+          { transaction }
+        );
+      }
+      if (!warehouseStockEnabled && product.unitType === 'WEIGHT') {
         await StockMovement.create(
           {
             warehouseId: invoice.warehouseId || 1,
@@ -1136,29 +1288,76 @@ const updatePurchaseById = async (req, res) => {
       const next = nextBatchQuantities.get(batchId) || {
         quantity: 0,
         freeQuantity: 0,
+        quantityUnit: previous.quantityUnit || 'PCS',
       };
       const quantityDelta = next.quantity - previous.quantity;
-      const availableQuantity = Number(batch.availableQuantity || 0) + quantityDelta;
       const totalReceivedQuantity =
         Number(batch.totalReceivedQuantity ?? batch.quantity ?? 0) + quantityDelta;
       const freeQuantity =
         Number(batch.freeQuantity || 0) +
         next.freeQuantity -
         previous.freeQuantity;
-      if (availableQuantity < -0.001 || totalReceivedQuantity < -0.001 || freeQuantity < -0.001) {
+      const availableQuantity = warehouseStockEnabled
+        ? Number(batch.availableQuantity || 0)
+        : Number(batch.availableQuantity || 0) + quantityDelta;
+      if ((!warehouseStockEnabled && availableQuantity < -0.001) || totalReceivedQuantity < -0.001 || freeQuantity < -0.001) {
         throw new Error(
           `Cannot reduce purchase quantity in batch ${batch.batchNumber}; some stock is no longer available`,
         );
       }
       await batch.update(
         {
-          availableQuantity: Math.max(0, availableQuantity),
-          quantity: Math.max(0, availableQuantity),
+          ...(!warehouseStockEnabled && {
+            availableQuantity: Math.max(0, availableQuantity),
+            quantity: Math.max(0, availableQuantity),
+          }),
           totalReceivedQuantity: Math.max(0, totalReceivedQuantity),
           freeQuantity: Math.max(0, freeQuantity),
         },
         { transaction },
       );
+    }
+
+    if (!warehouseStockEnabled) {
+      const editId = crypto.randomUUID();
+      for (const batchId of new Set([
+        ...previousBatchQuantities.keys(),
+        ...nextBatchQuantities.keys(),
+      ])) {
+        const previous = previousBatchQuantities.get(batchId) || { quantity: 0 };
+        const next = nextBatchQuantities.get(batchId) || { quantity: 0 };
+        const quantityDelta = next.quantity - previous.quantity;
+        if (Math.abs(quantityDelta) <= 0.001) continue;
+
+        const batch = batchesById.get(batchId) || await ProductBatch.findByPk(batchId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (!batch) {
+          throw new Error(`Purchase batch not found: ${batchId}`);
+        }
+        const product = lineItems.find(
+          (line) => Number(line.product.id) === Number(batch.productId)
+        )?.product || await Product.findByPk(batch.productId, { transaction });
+        if (!product) {
+          throw new Error(`Product not found: ${batch.productId}`);
+        }
+
+        await InventoryMovement.create({
+          companyId: invoice.companyId,
+          productId: product.id,
+          productBatchId: batch.id,
+          movementType: quantityDelta > 0 ? 'PURCHASE_RECEIPT' : 'PURCHASE_RETURN',
+          quantityDelta,
+          quantityUnit: next.quantityUnit || previous.quantityUnit ||
+            (product.unitType === 'WEIGHT' ? 'KG' : 'PCS'),
+          referenceType: 'PurchaseBillEdit',
+          referenceId: String(invoice.id),
+          idempotencyKey: `purchase-edit:${invoice.id}:${editId}:${batch.id}`,
+          reason: `Purchase Bill edit #${invoice.invoiceNumber}`,
+          performedBy: req.user?.id || null,
+        }, { transaction });
+      }
     }
 
     const totals = calculateInvoiceTotals(
@@ -1246,6 +1445,7 @@ const updatePurchaseById = async (req, res) => {
         itcEligible: eligibleForItc,
         itcEligibleAmount: eligibleForItc ? totals.tax : 0,
         itcIneligibleAmount: eligibleForItc ? 0 : totals.tax,
+        ...(warehouseStockEnabled && { warehouseId: purchaseWarehouseId }),
       },
       { transaction }
     );
@@ -1277,6 +1477,10 @@ const deletePurchase = async (req, res) => {
     if (!purchaseInvoice) {
       throw Object.assign(new Error('Purchase invoice not found'), { status: 404 });
     }
+    const warehouseStockEnabled = await warehouseStockEnabledFor(
+      purchaseInvoice.companyId,
+      transaction
+    );
     const PurchaseReturn = require('../mysql-models/PurchaseReturn');
     if (await PurchaseReturn.count({ where: { purchaseId: purchaseInvoice.id }, transaction })) {
       throw Object.assign(
@@ -1293,6 +1497,7 @@ const deletePurchase = async (req, res) => {
 
     const productDeltas = new Map();
     const batchDeltas = new Map();
+    const unbatchedDeltas = new Map();
     for (const item of purchaseItems) {
       const quantity = Number(
         item.totalQuantity ??
@@ -1315,27 +1520,37 @@ const deletePurchase = async (req, res) => {
         delta.freeQuantity += Number(item.freeQuantity || 0);
         batchDeltas.set(batchId, delta);
       } else {
-        const product = await Product.findByPk(productId, { transaction });
-        if (!product) {
-          throw Object.assign(new Error(`Product not found: ${productId}`), { status: 404 });
-        }
-        await StockMovement.create(
-          {
-            warehouseId: purchaseInvoice.warehouseId || 1,
-            productId,
-            movementType: 'ADJUSTMENT',
-            quantity: -quantity,
+        if (warehouseStockEnabled) {
+          const delta = unbatchedDeltas.get(productId) || {
+            quantity: 0,
             quantityUnit: item.quantityUnit || 'PCS',
-            referenceType: 'PurchaseBillDeletion',
-            referenceId: String(id),
-            notes: `Purchase bill deletion reversal #${purchaseInvoice.invoiceNumber}`,
-          },
-          { transaction }
-        );
+          };
+          delta.quantity += quantity;
+          unbatchedDeltas.set(productId, delta);
+        } else {
+          const product = await Product.findByPk(productId, { transaction });
+          if (!product) {
+            throw Object.assign(new Error(`Product not found: ${productId}`), { status: 404 });
+          }
+          await StockMovement.create(
+            {
+              warehouseId: purchaseInvoice.warehouseId || 1,
+              productId,
+              movementType: 'ADJUSTMENT',
+              quantity: -quantity,
+              quantityUnit: item.quantityUnit || 'PCS',
+              referenceType: 'PurchaseBillDeletion',
+              referenceId: String(id),
+              notes: `Purchase bill deletion reversal #${purchaseInvoice.invoiceNumber}`,
+            },
+            { transaction }
+          );
+        }
       }
     }
 
     for (const [productId, quantity] of productDeltas) {
+      if (warehouseStockEnabled) continue;
       const product = await Product.findByPk(productId, {
         transaction,
         lock: transaction.LOCK.UPDATE,
@@ -1408,21 +1623,50 @@ const deletePurchase = async (req, res) => {
       const remainingAvailable = Math.max(0, availableQuantity - delta.quantity);
       const remainingReceived = Math.max(0, totalReceivedQuantity - delta.quantity);
       const remainingFree = Math.max(0, freeQuantity - delta.freeQuantity);
-      await StockMovement.destroy({
-        where: {
-          batchId,
-          referenceType: 'PurchaseBill',
+      if (warehouseStockEnabled) {
+        await adjustWarehouseBatchStock({
+          companyId: purchaseInvoice.companyId,
+          warehouseId: purchaseInvoice.warehouseId || 1,
+          productId: delta.productId,
+          productBatchId: batchId,
+          quantityDelta: -delta.quantity,
+          movementType: 'PURCHASE_RETURN',
+          referenceType: 'PurchaseBillDeletion',
           referenceId: String(id),
-        },
-        transaction,
-      });
-
-      if (otherPurchaseCount === 0 && remainingAvailable <= 0.001) {
-        const movementCount = await StockMovement.count({
-          where: { batchId },
+          notes: `Purchase bill deletion reversal #${purchaseInvoice.invoiceNumber}`,
+          performedBy: req.user?.id,
           transaction,
         });
-        if (movementCount === 0) {
+      } else {
+        await InventoryMovement.create({
+          companyId: purchaseInvoice.companyId,
+          productId: delta.productId,
+          productBatchId: batchId,
+          movementType: 'PURCHASE_RETURN',
+          quantityDelta: -delta.quantity,
+          quantityUnit: delta.quantityUnit,
+          referenceType: 'PurchaseBillDeletion',
+          referenceId: String(id),
+          idempotencyKey: `purchase-delete:${id}:${batchId}`,
+          reason: `Purchase bill deletion reversal #${purchaseInvoice.invoiceNumber}`,
+          performedBy: req.user?.id || null,
+        }, { transaction });
+        await StockMovement.destroy({
+          where: {
+            batchId,
+            referenceType: 'PurchaseBill',
+            referenceId: String(id),
+          },
+          transaction,
+        });
+      }
+
+      if (otherPurchaseCount === 0 && remainingAvailable <= 0.001) {
+        const [movementCount, inventoryMovementCount] = await Promise.all([
+          StockMovement.count({ where: { batchId }, transaction }),
+          InventoryMovement.count({ where: { productBatchId: batchId }, transaction }),
+        ]);
+        if (movementCount === 0 && inventoryMovementCount === 0) {
           await batch.destroy({ transaction });
           continue;
         }
@@ -1430,27 +1674,50 @@ const deletePurchase = async (req, res) => {
 
       await batch.update(
         {
-          availableQuantity: remainingAvailable,
-          quantity: remainingAvailable,
+          ...(!warehouseStockEnabled && {
+            availableQuantity: remainingAvailable,
+            quantity: remainingAvailable,
+          }),
           totalReceivedQuantity: remainingReceived,
           freeQuantity: remainingFree,
+          ...(otherPurchaseCount === 0 && remainingReceived <= 0.001 && {
+            reconciliationStatus: 'ARCHIVED',
+          }),
         },
         { transaction }
       );
-      await StockMovement.create(
-        {
-          warehouseId: purchaseInvoice.warehouseId || 1,
-          productId: delta.productId,
-          batchId,
-          movementType: 'ADJUSTMENT',
-          quantity: -delta.quantity,
-          quantityUnit: delta.quantityUnit,
-          referenceType: 'PurchaseBillDeletion',
-          referenceId: String(id),
-          notes: `Purchase bill deletion reversal #${purchaseInvoice.invoiceNumber}`,
-        },
-        { transaction }
-      );
+      if (!warehouseStockEnabled) {
+        await StockMovement.create(
+          {
+            warehouseId: purchaseInvoice.warehouseId || 1,
+            productId: delta.productId,
+            batchId,
+            movementType: 'ADJUSTMENT',
+            quantity: -delta.quantity,
+            quantityUnit: delta.quantityUnit,
+            referenceType: 'PurchaseBillDeletion',
+            referenceId: String(id),
+            notes: `Purchase bill deletion reversal #${purchaseInvoice.invoiceNumber}`,
+          },
+          { transaction }
+        );
+      }
+    }
+
+    for (const [productId, delta] of unbatchedDeltas) {
+      await adjustWarehouseBatchStock({
+        companyId: purchaseInvoice.companyId,
+        warehouseId: purchaseInvoice.warehouseId || 1,
+        productId,
+        productBatchId: null,
+        quantityDelta: -delta.quantity,
+        movementType: 'PURCHASE_RETURN',
+        referenceType: 'PurchaseBillDeletion',
+        referenceId: String(id),
+        notes: `Purchase bill deletion reversal #${purchaseInvoice.invoiceNumber}`,
+        performedBy: req.user?.id,
+        transaction,
+      });
     }
 
     await purchaseInvoice.destroy({ transaction });

@@ -9,6 +9,9 @@ const Product = require('../mysql-models/Product');
 const ProductBatch = require('../mysql-models/ProductBatch');
 const ProductVariant = require('../mysql-models/ProductVariant');
 const StockMovement = require('../mysql-models/StockMovement');
+const CompanyInventorySettings = require('../mysql-models/CompanyInventorySettings');
+const Warehouse = require('../mysql-models/Warehouse');
+const WarehouseStockBalance = require('../mysql-models/WarehouseStockBalance');
 const {
   getQuickSaleIdentityKey,
   normalizeQuickSaleName,
@@ -448,6 +451,7 @@ async function updateAlias(req, res, action, mutate) {
       mappingStatus: alias.mappingStatus,
       linkedProductId: alias.linkedProductId,
       linkedProductBatchId: alias.linkedProductBatchId,
+      linkedWarehouseId: alias.linkedWarehouseId,
       linkedQuantity: safeNumber(alias.linkedQuantity),
       mappedBy: alias.mappedBy,
       mappedAt: alias.mappedAt,
@@ -463,6 +467,7 @@ async function updateAlias(req, res, action, mutate) {
       mappingStatus: alias.mappingStatus,
       linkedProductId: alias.linkedProductId,
       linkedProductBatchId: alias.linkedProductBatchId,
+      linkedWarehouseId: alias.linkedWarehouseId,
       linkedQuantity: safeNumber(alias.linkedQuantity),
       mappedBy: alias.mappedBy,
       mappedAt: alias.mappedAt,
@@ -527,6 +532,7 @@ const mapQuickSaleAlias = (req, res) => updateAlias(
     alias,
     productId: Number(req.body.productId),
     batchId: Number(req.body.batchId),
+    warehouseId: Number(req.body.warehouseId),
     companyId: companyForQuickSaleRequest(req),
     actorUserId: req.user.id,
     transaction,
@@ -549,11 +555,48 @@ const listQuickSaleProductBatches = async (req, res) => {
     if (!product) {
       throw Object.assign(new Error('The selected registered product does not exist'), { status: 404 });
     }
+    const inventorySettings = await CompanyInventorySettings.findOne({
+      where: { companyId },
+      attributes: ['warehouseStockEnabled'],
+    });
+    let warehouseBalances = null;
+    if (inventorySettings?.warehouseStockEnabled) {
+      const warehouseId = Number(req.query.warehouseId);
+      if (!Number.isInteger(warehouseId) || warehouseId <= 0) {
+        throw Object.assign(new Error('Select a warehouse before loading available batches'), { status: 400 });
+      }
+      const warehouse = await Warehouse.findOne({
+        where: { id: warehouseId, companyId, isActive: true },
+        attributes: ['id'],
+      });
+      if (!warehouse) {
+        throw Object.assign(new Error('Selected warehouse is not active in this company'), { status: 400 });
+      }
+      const balances = await WarehouseStockBalance.findAll({
+        where: {
+          companyId,
+          warehouseId,
+          productId,
+          productBatchId: { [Op.ne]: null },
+          availableQuantity: { [Op.gt]: 0 },
+        },
+        attributes: ['productBatchId', 'availableQuantity'],
+      });
+      warehouseBalances = new Map(
+        balances.map((balance) => [
+          Number(balance.productBatchId),
+          Number(balance.availableQuantity || 0),
+        ]),
+      );
+    }
+
     const batches = await ProductBatch.findAll({
       where: {
         productId,
         companyId,
-        availableQuantity: { [Op.gt]: 0 },
+        ...(warehouseBalances
+          ? { id: { [Op.in]: [...warehouseBalances.keys()] } }
+          : { availableQuantity: { [Op.gt]: 0 } }),
       },
       attributes: [
         'id',
@@ -576,7 +619,9 @@ const listQuickSaleProductBatches = async (req, res) => {
         return {
           ...batch.toJSON(),
           mrp: Number(batch.mrp || 0),
-          availableQuantity: Number(batch.availableQuantity || 0),
+          availableQuantity: warehouseBalances
+            ? Number(warehouseBalances.get(Number(batch.id)) || 0)
+            : Number(batch.availableQuantity || 0),
           isExpired: Boolean(expiryDate && expiryDate < today),
         };
       }),

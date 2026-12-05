@@ -5,6 +5,9 @@ const SalesItem = require('../mysql-models/Sales-Items');
 const PurchaseItem = require('../mysql-models/Purchase-Items');
 const Purchase = require('../mysql-models/PurchaseBill');
 const ProductBatch = require('../mysql-models/ProductBatch');
+const CompanyInventorySettings = require('../mysql-models/CompanyInventorySettings');
+const CompanyProductInventory = require('../mysql-models/CompanyProductInventory');
+const Warehouse = require('../mysql-models/Warehouse');
 const ProductVariant = require('../mysql-models/ProductVariant');
 const { validationResult } = require('express-validator');
 const { Op } = require('sequelize');
@@ -18,7 +21,7 @@ const {
   normalizeProductQuantity,
 } = require('../utils/productQuantity');
 const { receivePurchaseBatch } = require('../utils/inventoryBatches');
-const { adjustedUnbatchedAverageCost } = require('../utils/inventoryValuation');
+const { adjustWarehouseBatchStock } = require('../utils/warehouseInventory');
 const { getLatestBatchPriceHistory } = require('../utils/batchPriceHistory');
 const {
   findAvailableProductBarcode,
@@ -29,6 +32,60 @@ const isStaffRequest = (req) => req.authRole?.systemKey === 'STAFF';
 const productErrorStatus = (error, fallback) =>
   error.status ||
   (error.name === 'SequelizeUniqueConstraintError' ? 409 : fallback);
+
+const resolveInventoryCompanyId = (req) => {
+  const authenticatedCompanyId = Number(
+    req.user?.companyId ?? req.loyaltyUser?.companyId
+  );
+  const submittedCompanyId = Number(req.body?.companyId);
+  if (
+    Number.isInteger(authenticatedCompanyId) &&
+    authenticatedCompanyId > 0 &&
+    Number.isInteger(submittedCompanyId) &&
+    submittedCompanyId > 0 &&
+    authenticatedCompanyId !== submittedCompanyId &&
+    !req.isSystemAdministrator
+  ) {
+    throw Object.assign(new Error('Cannot change stock for another company'), { status: 403 });
+  }
+  const companyId =
+    Number.isInteger(authenticatedCompanyId) && authenticatedCompanyId > 0
+      ? authenticatedCompanyId
+      : submittedCompanyId;
+  return Number.isInteger(companyId) && companyId > 0 ? companyId : null;
+};
+
+const isWarehouseStockEnabled = async (companyId, transaction) => {
+  if (!companyId) return false;
+  const settings = await CompanyInventorySettings.findOne({
+    where: { companyId },
+    transaction,
+  });
+  return Boolean(settings?.warehouseStockEnabled);
+};
+
+const resolveActiveWarehouse = async (req, companyId, transaction) => {
+  const requestedWarehouseId = Number(req.body?.warehouseId);
+  const warehouse = await Warehouse.findOne({
+    where: {
+      ...(Number.isInteger(requestedWarehouseId) && requestedWarehouseId > 0
+        ? { id: requestedWarehouseId }
+        : {}),
+      companyId,
+      isActive: true,
+    },
+    order: [['isDefault', 'DESC'], ['id', 'ASC']],
+    transaction,
+    lock: transaction?.LOCK?.UPDATE,
+  });
+  if (!warehouse) {
+    throw Object.assign(
+      new Error('Select an active warehouse belonging to this company'),
+      { status: 400 }
+    );
+  }
+  return warehouse;
+};
 
 const productForRequest = (req, product) => {
   const data = productWithMargin(product);
@@ -84,8 +141,47 @@ const assertUnitTypeCanChange = async (product, unitConfig) => {
 const getProducts = async (req, res) => {
   try {
     const products = await Product.findAll();
+    const companyId = Number(req.user?.companyId ?? req.loyaltyUser?.companyId);
+    const inventorySettings = Number.isInteger(companyId) && companyId > 0
+      ? await CompanyProductInventory.findAll({ where: { companyId } })
+      : [];
+    const batchTotals = new Map();
+    if (Number.isInteger(companyId) && companyId > 0 && products.length > 0) {
+      const batches = await ProductBatch.findAll({
+        where: {
+          companyId,
+          productId: { [Op.in]: products.map((product) => Number(product.id)) },
+          reconciliationStatus: { [Op.ne]: 'ARCHIVED' },
+          availableQuantity: { [Op.gt]: 0 },
+        },
+        attributes: ['productId', 'availableQuantity'],
+      });
+      batches.forEach((batch) => {
+        const productId = Number(batch.productId);
+        batchTotals.set(
+          productId,
+          Number(batchTotals.get(productId) || 0) + Number(batch.availableQuantity || 0),
+        );
+      });
+    }
+    const settingByProductId = new Map(
+      inventorySettings.map((setting) => [Number(setting.productId), setting])
+    );
 
-    return res.status(200).json(products.map((product) => productForRequest(req, product)));
+    return res.status(200).json(products.map((product) => {
+      const setting = settingByProductId.get(Number(product.id));
+      const stockQuantity = Math.max(
+        Number(product.stockQuantity || 0),
+        Number(batchTotals.get(Number(product.id)) || 0),
+      );
+      return {
+        ...productForRequest(req, product),
+        stockQuantity,
+        inventoryType: setting?.inventoryType || 'MERCHANDISE',
+        inventoryActive: setting ? Boolean(setting.isActive) : true,
+        allowDirectSale: setting ? Boolean(setting.allowDirectSale) : true,
+      };
+    }));
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }
@@ -246,6 +342,11 @@ const createProduct = async (req, res) => {
       req.body.stockUnit,
       unitConfig
     );
+    const companyId = resolveInventoryCompanyId(req);
+    const warehouseStockEnabled = await isWarehouseStockEnabled(companyId, transaction);
+    const warehouse = warehouseStockEnabled
+      ? await resolveActiveWarehouse(req, companyId, transaction)
+      : null;
     const pricing = resolveProductPricing(req.body);
     const barcodeFields = await getProductBarcodeFields(Product, barcode, {
       ProductVariant,
@@ -277,6 +378,15 @@ const createProduct = async (req, res) => {
       brandId: brandId || null,
     }, { transaction });
 
+    if (warehouseStockEnabled) {
+      await CompanyProductInventory.create({
+        companyId,
+        productId: product.id,
+        inventoryType: 'MERCHANDISE',
+        allowDirectSale: true,
+      }, { transaction });
+    }
+
     if (normalizedStock > 0) {
       const batch = await receivePurchaseBatch({
         product,
@@ -289,21 +399,38 @@ const createProduct = async (req, res) => {
         mrp: MRP,
         salePrice: pricing.sellingPrice,
         gstPercentage: pricing.taxRate,
-        companyId: req.loyaltyUser?.companyId ?? req.body.companyId ?? null,
+        companyId,
         transaction,
       });
-      await StockMovement.create({
-        warehouseId: req.body.warehouseId || 1,
-        productId: product.id,
-        batchId: batch.id,
-        movementType: 'ADJUSTMENT',
-        quantity: normalizedStock,
-        quantityUnit: unitConfig.baseUnit,
-        referenceType: 'ProductOpeningStock',
-        referenceId: String(product.id),
-        notes: `Opening stock batch ${batch.batchNumber}`,
-        performedBy: req.body.userId || req.user?.id || null,
-      }, { transaction });
+      if (warehouseStockEnabled) {
+        await adjustWarehouseBatchStock({
+          companyId,
+          warehouseId: Number(warehouse.id),
+          productId: product.id,
+          productBatchId: batch.id,
+          quantityDelta: normalizedStock,
+          movementType: 'ADJUSTMENT',
+          referenceType: 'ProductOpeningStock',
+          referenceId: String(product.id),
+          notes: `Opening stock batch ${batch.batchNumber}`,
+          performedBy: req.user?.id,
+          transaction,
+        });
+      } else {
+        await StockMovement.create({
+          companyId,
+          warehouseId: req.body.warehouseId || 1,
+          productId: product.id,
+          batchId: batch.id,
+          movementType: 'ADJUSTMENT',
+          quantity: normalizedStock,
+          quantityUnit: unitConfig.baseUnit,
+          referenceType: 'ProductOpeningStock',
+          referenceId: String(product.id),
+          notes: `Opening stock batch ${batch.batchNumber}`,
+          performedBy: req.body.userId || req.user?.id || null,
+        }, { transaction });
+      }
     }
 
     await transaction.commit();
@@ -318,6 +445,11 @@ const createProduct = async (req, res) => {
 // @route   PUT /api/products/:id
 // @access  Public
 const updateProduct = async (req, res) => {
+  if (req.body?.stockQuantity !== undefined) {
+    return res.status(409).json({
+      message: 'Stock is batch-managed; receive, adjust, or reconcile a product batch instead',
+    });
+  }
   const transaction = await sequelize.transaction();
   try {
     const product = await Product.findByPk(req.params.id, {
@@ -351,10 +483,10 @@ const updateProduct = async (req, res) => {
         );
       }
     }
-    const incomingUnitCost = req.body.unbatchedAcquisitionCost;
     delete updates.unbatchedAcquisitionCost;
     delete updates.unbatchedAverageCost;
     delete updates.stockUnit;
+    delete updates.stockQuantity;
     [
       'sellingPrice',
       'profitMargin',
@@ -371,29 +503,6 @@ const updateProduct = async (req, res) => {
     const unitConfig = resolveProductUnitConfig(req.body, product);
     await assertUnitTypeCanChange(product, unitConfig);
     Object.assign(updates, unitConfig);
-    if (req.body.stockQuantity !== undefined) {
-      updates.stockQuantity = normalizeStockQuantity(
-        req.body.stockQuantity,
-        req.body.stockUnit,
-        unitConfig
-      );
-      const batchQuantity = Number(await ProductBatch.sum('availableQuantity', {
-        where: { productId: product.id },
-        transaction,
-      })) || 0;
-      updates.unbatchedAverageCost = adjustedUnbatchedAverageCost({
-        currentStock: product.stockQuantity,
-        nextStock: updates.stockQuantity,
-        batchQuantity,
-        averageCost: product.unbatchedAverageCost,
-        incomingQuantity: Math.max(
-          0,
-          updates.stockQuantity - Number(product.stockQuantity || 0)
-        ),
-        incomingUnitCost,
-      });
-    }
-
     const pricing = resolveProductPricing(req.body, product, { required: false });
     if (pricing) {
       Object.assign(updates, {
@@ -496,19 +605,25 @@ const generateProductBarcodeCandidate = async (req, res) => {
   }
 };
 
-// @desc    Update product quantity Bulk
+// @desc    Bulk update product details and pricing
 // @route   PUT /api/products/:id
 // @access  Public
 const updateStockBulk = async (req, res) => {
+  const items = req.body;
+  if (!Array.isArray(items)) {
+    return res.status(400).json({ message: 'Invalid data format' });
+  }
+  if (items.some((item) => !item || typeof item !== 'object')) {
+    return res.status(400).json({ message: 'Invalid product update item' });
+  }
+  if (items.some((item) => item.stockQuantity !== undefined)) {
+    return res.status(409).json({
+      message: 'Stock is batch-managed; receive, adjust, or reconcile a product batch instead',
+    });
+  }
+
   const transaction = await sequelize.transaction();
   try {
-    const items = req.body; // array of { id, stockQuantity }
-
-    if (!Array.isArray(items)) {
-      await transaction.rollback();
-      return res.status(400).json({ message: 'Invalid data format' });
-    }
-
     for (const item of items) {
       if (!item.id) {
         throw new Error('Missing item Id');
@@ -522,28 +637,6 @@ const updateStockBulk = async (req, res) => {
       const unitConfig = resolveProductUnitConfig(item, product);
       await assertUnitTypeCanChange(product, unitConfig);
       const updates = { ...unitConfig };
-      if (item.stockQuantity !== undefined) {
-        updates.stockQuantity = normalizeStockQuantity(
-          item.stockQuantity,
-          item.stockUnit,
-          unitConfig
-        );
-        const batchQuantity = Number(await ProductBatch.sum('availableQuantity', {
-          where: { productId: product.id },
-          transaction,
-        })) || 0;
-        updates.unbatchedAverageCost = adjustedUnbatchedAverageCost({
-          currentStock: product.stockQuantity,
-          nextStock: updates.stockQuantity,
-          batchQuantity,
-          averageCost: product.unbatchedAverageCost,
-          incomingQuantity: Math.max(
-            0,
-            updates.stockQuantity - Number(product.stockQuantity || 0)
-          ),
-          incomingUnitCost: item.unbatchedAcquisitionCost,
-        });
-      }
       if (item.discount !== undefined) {
         const discount = Number(item.discount);
         if (!Number.isFinite(discount) || discount < 0 || discount > 100) {
@@ -586,12 +679,12 @@ const updateStockBulk = async (req, res) => {
     });
 
     return res.status(200).json({
-      message: 'Stock updated successfully',
+      message: 'Products updated successfully',
       data: updatedProducts.map((product) => productForRequest(req, product)),
     });
   } catch (error) {
     if (!transaction.finished) await transaction.rollback();
-    return res.status(400).json({ message: error.message });
+    return res.status(productErrorStatus(error, 400)).json({ message: error.message });
   }
 };
 
@@ -600,6 +693,11 @@ const updateStockBulk = async (req, res) => {
 // @access  Public
 const deleteProduct = async (req, res) => {
   try {
+    if (await isWarehouseStockEnabled(resolveInventoryCompanyId(req))) {
+      return res.status(409).json({
+        message: 'Products cannot be deleted while warehouse stock is enabled; retain the product and its inventory history',
+      });
+    }
     const product = await Product.findByPk(req.params.id);
 
     if (!product) {
@@ -666,6 +764,7 @@ const getProductBatches = async (req, res) => {
       return res.status(200).json(history);
     }
     if (String(req.query.availableOnly).toLowerCase() === 'true') {
+      where.reconciliationStatus = { [Op.ne]: 'ARCHIVED' };
       const includeBatchId = Number(req.query.includeBatchId);
       where[Op.or] = [
         { availableQuantity: { [Op.gt]: 0 } },
@@ -698,7 +797,6 @@ const addProductBatch = async (req, res) => {
       salePrice,
       purchasePrice,
       gstPercentage,
-      companyId,
       userId,
       quantityUnit,
     } = req.body;
@@ -709,6 +807,24 @@ const addProductBatch = async (req, res) => {
     if (!product) {
       await transaction.rollback();
       return res.status(404).json({ message: 'Product not found' });
+    }
+    const companyId = resolveInventoryCompanyId(req);
+    const warehouseStockEnabled = await isWarehouseStockEnabled(companyId, transaction);
+    const warehouse = warehouseStockEnabled
+      ? await resolveActiveWarehouse(req, companyId, transaction)
+      : null;
+    if (warehouseStockEnabled) {
+      const companyProduct = await CompanyProductInventory.findOne({
+        where: { companyId, productId: product.id },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!companyProduct) {
+        throw Object.assign(
+          new Error('Reconcile this product for the company before receiving more stock'),
+          { status: 409 }
+        );
+      }
     }
     if (!String(batchNumber || '').trim()) {
       await transaction.rollback();
@@ -735,32 +851,52 @@ const addProductBatch = async (req, res) => {
       mrp: mrp ?? MRP ?? product.MRP,
       salePrice: salePrice ?? product.salesPrice,
       gstPercentage: gstPercentage ?? product.taxRate,
-      companyId: companyId ?? product.companyId ?? null,
+      companyId: companyId ?? null,
       transaction,
     });
     const receivedQuantity = paid.quantity + freeQuantity;
-    await product.increment('stockQuantity', {
-      by: receivedQuantity,
-      transaction,
-    });
-    await StockMovement.create({
-      warehouseId: req.body.warehouseId || 1,
-      productId: product.id,
-      batchId: batch.id,
-      movementType: 'PURCHASE',
-      quantity: receivedQuantity,
-      quantityUnit: paid.quantityUnit,
-      referenceType: 'ProductBatch',
-      referenceId: String(batch.id),
-      notes: `Batch receipt ${batch.batchNumber}`,
-      performedBy: userId || req.user?.id || null,
-    }, { transaction });
+    if (warehouseStockEnabled) {
+      await adjustWarehouseBatchStock({
+        companyId,
+        warehouseId: Number(warehouse.id),
+        productId: product.id,
+        productBatchId: batch.id,
+        quantityDelta: receivedQuantity,
+        movementType: 'PURCHASE',
+        referenceType: 'ProductBatch',
+        referenceId: String(batch.id),
+        notes: `Batch receipt ${batch.batchNumber}`,
+        performedBy: req.user?.id,
+        transaction,
+      });
+    } else {
+      await product.increment('stockQuantity', {
+        by: receivedQuantity,
+        transaction,
+      });
+      await StockMovement.create({
+        companyId,
+        warehouseId: req.body.warehouseId || 1,
+        productId: product.id,
+        batchId: batch.id,
+        movementType: 'PURCHASE',
+        quantity: receivedQuantity,
+        quantityUnit: paid.quantityUnit,
+        referenceType: 'ProductBatch',
+        referenceId: String(batch.id),
+        notes: `Batch receipt ${batch.batchNumber}`,
+        performedBy: userId || req.user?.id || null,
+      }, { transaction });
+    }
 
     await transaction.commit();
     return res.status(201).json(batch);
   } catch (error) {
     if (!transaction.finished) await transaction.rollback();
-    return res.status(error.code === 'INVALID_PRODUCT_QUANTITY' ? 400 : 500)
+    return res.status(productErrorStatus(
+      error,
+      error.code === 'INVALID_PRODUCT_QUANTITY' ? 400 : 500
+    ))
       .json({ message: error.message });
   }
 };
@@ -769,16 +905,52 @@ const addProductBatch = async (req, res) => {
 const updateProductBatch = async (req, res) => {
   try {
     const { productId, batchId } = req.params;
-    const batch = await ProductBatch.findOne({ where: { id: batchId, productId } });
+    const companyId = resolveInventoryCompanyId(req);
+    const warehouseStockEnabled = await isWarehouseStockEnabled(companyId);
+    const batch = await ProductBatch.findOne({
+      where: {
+        id: batchId,
+        productId,
+        ...(warehouseStockEnabled ? { companyId } : {}),
+      },
+    });
 
     if (!batch) {
       return res.status(404).json({ message: 'Batch not found' });
     }
+    if (
+      [
+        'quantity',
+        'availableQuantity',
+        'totalReceivedQuantity',
+        'freeQuantity',
+      ].some((field) => Object.prototype.hasOwnProperty.call(req.body, field))
+    ) {
+      return res.status(409).json({
+        message: 'Use a warehouse stock adjustment to change batch quantities',
+      });
+    }
 
-    await batch.update(req.body);
+    const updates = warehouseStockEnabled
+      ? Object.fromEntries(
+          Object.entries(req.body).filter(([field]) =>
+            [
+              'batchNumber',
+              'mfgDate',
+              'expiryDate',
+              'mrp',
+              'salePrice',
+              'purchasePrice',
+              'gstPercentage',
+              'discount',
+            ].includes(field)
+          )
+        )
+      : req.body;
+    await batch.update(updates);
     return res.status(200).json(batch);
   } catch (error) {
-    return res.status(500).json({ message: error.message });
+    return res.status(productErrorStatus(error, 500)).json({ message: error.message });
   }
 };
 
@@ -786,7 +958,19 @@ const updateProductBatch = async (req, res) => {
 const deleteProductBatch = async (req, res) => {
   try {
     const { productId, batchId } = req.params;
-    const batch = await ProductBatch.findOne({ where: { id: batchId, productId } });
+    const companyId = resolveInventoryCompanyId(req);
+    if (await isWarehouseStockEnabled(companyId)) {
+      return res.status(409).json({
+        message: 'Batches cannot be deleted while warehouse stock is enabled; preserve the batch for inventory and movement history',
+      });
+    }
+    const batch = await ProductBatch.findOne({
+      where: {
+        id: batchId,
+        productId,
+        ...(companyId ? { companyId } : {}),
+      },
+    });
 
     if (!batch) {
       return res.status(404).json({ message: 'Batch not found' });
@@ -795,7 +979,7 @@ const deleteProductBatch = async (req, res) => {
     await batch.destroy();
     return res.status(200).json({ message: 'Batch deleted successfully' });
   } catch (error) {
-    return res.status(500).json({ message: error.message });
+    return res.status(productErrorStatus(error, 500)).json({ message: error.message });
   }
 };
 

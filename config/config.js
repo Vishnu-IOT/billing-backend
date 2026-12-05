@@ -5,7 +5,7 @@ module.exports = {
         username: process.env.MYSQLUSER,
         password: process.env.MYSQL_ROOT_PASSWORD,
         database: process.env.MYSQL_DATABASE,
-        host: process.env.MYSQL_HOST,
+        host: process.env.MYSQLHOST || process.env.MYSQL_HOST,
         port: process.env.MYSQLPORT,
         dialect: "mysql",
     },

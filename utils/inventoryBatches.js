@@ -2,7 +2,6 @@
 
 const { Op } = require('sequelize');
 const ProductBatch = require('../mysql-models/ProductBatch');
-const { getUnbatchedStockQuantity } = require('./inventoryStock');
 
 const allocationError = (message) => Object.assign(new Error(message), {
   code: 'INVALID_BATCH_ALLOCATION',
@@ -33,6 +32,7 @@ const getFifoPaidBatchIds = async ({
   useProductStockOnly = false,
   requireBatchStock = false,
   companyId,
+  warehouseId,
   transaction,
 }) => {
   if (useProductStockOnly) return [];
@@ -40,20 +40,38 @@ const getFifoPaidBatchIds = async ({
     where: {
       productId,
       availableQuantity: { [Op.gt]: 0 },
-      ...(requireBatchStock ? { companyId: Number(companyId) } : {}),
+      reconciliationStatus: { [Op.ne]: 'ARCHIVED' },
+      ...(Number.isInteger(Number(companyId)) && Number(companyId) > 0
+        ? { companyId: Number(companyId) }
+        : {}),
     },
     order: [['createdAt', 'ASC'], ['id', 'ASC']],
     transaction,
     lock: transaction.LOCK.UPDATE,
   });
   const today = new Date().toISOString().slice(0, 10);
+  let batchAvailable = (batch) => Number(batch.availableQuantity || 0);
+  if (warehouseId) {
+    const WarehouseStockBalance = require('../mysql-models/WarehouseStockBalance');
+    const balances = await WarehouseStockBalance.findAll({
+      where: { companyId: Number(companyId), warehouseId: Number(warehouseId), productId },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    const availableByBatch = new Map(
+      balances
+        .filter((balance) => balance.productBatchId != null)
+        .map((balance) => [Number(balance.productBatchId), Number(balance.availableQuantity || 0)])
+    );
+    batchAvailable = (batch) => Number(availableByBatch.get(Number(batch.id)) || 0);
+  }
   let remaining = round3(Number(paidQuantity));
   const selectedIds = [];
   for (const batch of candidates) {
     const expiryDate = batchExpiryDate(batch);
     if (expiryDate && expiryDate < today) continue;
     if (remaining <= 0) break;
-    const quantity = round3(Math.min(Number(batch.availableQuantity || 0), remaining));
+    const quantity = round3(Math.min(batchAvailable(batch), remaining));
     if (quantity > 0) {
       selectedIds.push(Number(batch.id));
       remaining = round3(remaining - quantity);
@@ -99,6 +117,7 @@ const receivePurchaseBatch = async ({
       salePrice,
       gstPercentage,
       companyId: companyId || null,
+      reconciliationStatus: 'VERIFIED',
     },
     { transaction }
   );
@@ -110,13 +129,13 @@ const allocateBatchStock = async ({
   paidQuantity,
   manualBatchId,
   manualAllocations,
-  allowUnbatchedStock = false,
   useProductStockOnly = false,
-  unbatchedStockQuantity = 0,
   expectedPriceGroup,
   requireBatchStock = false,
   requirePriceGroupAllocation = false,
   companyId,
+  warehouseId,
+  warehouseStockOnly = false,
   transaction,
 }) => {
   const requested = round3(Number(totalQuantity));
@@ -128,38 +147,38 @@ const allocateBatchStock = async ({
     throw allocationError('Requested batch quantity is invalid');
   }
 
+  if (useProductStockOnly) {
+    throw allocationError('Unbatched stock is unavailable; sell from a verified product batch');
+  }
+
   if (requireBatchStock && (!Number.isInteger(Number(companyId)) || Number(companyId) <= 0)) {
     throw allocationError('A valid authenticated company is required for batch allocation');
   }
   if (
+    warehouseStockOnly &&
+    (!Number.isInteger(Number(companyId)) || Number(companyId) <= 0 ||
+      !Number.isInteger(Number(warehouseId)) || Number(warehouseId) <= 0)
+  ) {
+    throw allocationError('Company and warehouse are required for warehouse stock allocation');
+  }
+  if (
     requireBatchStock &&
-    (useProductStockOnly || (requirePriceGroupAllocation &&
-      (!expectedPriceGroup || !Array.isArray(manualAllocations) || manualAllocations.length === 0)))
+    requirePriceGroupAllocation &&
+    (!expectedPriceGroup || !Array.isArray(manualAllocations) || manualAllocations.length === 0)
   ) {
     throw allocationError(
       'POS sales require a selected batch price group and explicit batch allocations'
     );
   }
 
-  if (useProductStockOnly) {
-    const availableStock = Number(unbatchedStockQuantity);
-    if (!Number.isFinite(availableStock) || availableStock < requested) {
-      throw allocationError(`Insufficient product stock for product ${productId}`);
-    }
-
-    return [{
-      batch: null,
-      quantity: requested,
-      paidQuantity: paid,
-      freeQuantity: round3(requested - paid),
-    }];
-  }
-
   const lockedCandidates = await ProductBatch.findAll({
     where: {
       productId,
       availableQuantity: { [Op.gt]: 0 },
-      ...(requireBatchStock ? { companyId: Number(companyId) } : {}),
+      reconciliationStatus: { [Op.ne]: 'ARCHIVED' },
+      ...(Number.isInteger(Number(companyId)) && Number(companyId) > 0
+        ? { companyId: Number(companyId) }
+        : {}),
     },
     order: [['createdAt', 'ASC'], ['id', 'ASC']],
     transaction,
@@ -170,10 +189,34 @@ const allocateBatchStock = async ({
     (Number(batch.productId) === Number(productId) &&
       Number(batch.companyId) === Number(companyId))
   );
+  let warehouseBatchQuantities = null;
+  if (warehouseStockOnly) {
+    const WarehouseStockBalance = require('../mysql-models/WarehouseStockBalance');
+    const warehouseBalances = await WarehouseStockBalance.findAll({
+      where: {
+        companyId: Number(companyId),
+        warehouseId: Number(warehouseId),
+        productId: Number(productId),
+      },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    warehouseBatchQuantities = new Map(
+      warehouseBalances
+        .filter((balance) => balance.productBatchId != null)
+        .map((balance) => [
+          Number(balance.productBatchId),
+          round3(Number(balance.availableQuantity || 0)),
+        ])
+    );
+  }
+  const availableInScope = (batch) => warehouseBatchQuantities
+    ? Number(warehouseBatchQuantities.get(Number(batch.id)) || 0)
+    : Number(batch.availableQuantity || 0);
   const today = new Date().toISOString().slice(0, 10);
   let candidates = scopedCandidates.filter((batch) => {
     const expiryDate = batchExpiryDate(batch);
-    return !expiryDate || expiryDate >= today;
+    return (!expiryDate || expiryDate >= today) && availableInScope(batch) > 0;
   });
   if (expectedPriceGroup) {
     const expectedKey = priceGroupKey(expectedPriceGroup);
@@ -191,6 +234,7 @@ const allocateBatchStock = async ({
       const expiryDate = batchExpiryDate(batch);
       return (
         (!expiryDate || expiryDate >= today) &&
+        availableInScope(batch) > 0 &&
         priceGroupKey({
           mrp: batch.mrp,
           salePrice: batch.salePrice,
@@ -199,35 +243,29 @@ const allocateBatchStock = async ({
         }) === expectedKey
       );
     });
-    if (!candidates.length) {
+    const manuallySelectedStockAvailable = Array.isArray(manualAllocations)
+      ? manualAllocations.some((allocation) =>
+          scopedCandidates.some(
+            (batch) =>
+              Number(batch.id) === Number(allocation.batchId) &&
+              availableInScope(batch) > 0
+          )
+        )
+      : manualBatchId !== undefined && manualBatchId !== null
+        ? scopedCandidates.some(
+            (batch) =>
+              Number(batch.id) === Number(manualBatchId) &&
+              availableInScope(batch) > 0
+          )
+        : false;
+    if (!candidates.length && !manuallySelectedStockAvailable) {
       throw allocationError('Selected MRP price group is no longer available');
     }
   }
-  const batchAvailableQuantity = round3(
-    candidates.reduce(
-      (total, batch) => total + Number(batch.availableQuantity || 0),
-      0
-    )
-  );
-  const trackedBatchQuantity = round3(
-    scopedCandidates.reduce(
-      (total, batch) => total + Number(batch.availableQuantity || 0),
-      0
-    )
-  );
-  const productAvailableQuantity = Number(unbatchedStockQuantity);
-  let unbatchedRemaining =
-    !expectedPriceGroup &&
-    !requireBatchStock &&
-    allowUnbatchedStock &&
-    Number.isFinite(productAvailableQuantity)
-      ? getUnbatchedStockQuantity(productAvailableQuantity, trackedBatchQuantity)
-      : 0;
   const candidatesById = new Map(
     candidates.map((batch) => [Number(batch.id), batch])
   );
   const paidByBatch = new Map();
-  let unbatchedPaidQuantity = 0;
 
   if (Array.isArray(manualAllocations) && manualAllocations.length > 0) {
     const requestedAllocations = manualAllocations.map((allocation) => ({
@@ -255,7 +293,7 @@ const allocateBatchStock = async ({
       const nextPaid = round3(
         Number(paidByBatch.get(allocation.batchId) || 0) + allocation.quantity
       );
-      if (Number(batch.availableQuantity || 0) < nextPaid) {
+      if (availableInScope(batch) < nextPaid) {
         throw allocationError(`Insufficient stock in batch ${batch.batchNumber}`);
       }
       paidByBatch.set(allocation.batchId, nextPaid);
@@ -266,7 +304,7 @@ const allocateBatchStock = async ({
     if (!Number.isInteger(selectedBatchId) || !selectedBatch) {
       throw allocationError('The selected batch does not belong to this product or has no available stock');
     }
-    if (Number(selectedBatch.availableQuantity || 0) < paid) {
+    if (availableInScope(selectedBatch) < paid) {
       throw allocationError(`Insufficient stock in batch ${selectedBatch.batchNumber}`);
     }
     if (paid > 0) paidByBatch.set(selectedBatchId, paid);
@@ -275,7 +313,7 @@ const allocateBatchStock = async ({
     for (const batch of candidates) {
       if (paidRemaining <= 0) break;
       const quantity = round3(Math.min(
-        Number(batch.availableQuantity || 0),
+        availableInScope(batch),
         paidRemaining,
       ));
       if (quantity > 0) {
@@ -283,15 +321,9 @@ const allocateBatchStock = async ({
         paidRemaining = round3(paidRemaining - quantity);
       }
     }
-    if (paidRemaining > unbatchedRemaining + 0.001) {
-      throw allocationError(
-        allowUnbatchedStock
-          ? `Insufficient product stock for product ${productId}`
-          : `Insufficient batch stock for product ${productId}`
-      );
+    if (paidRemaining > 0.001) {
+      throw allocationError(`Insufficient available batch stock for product ${productId}`);
     }
-    unbatchedPaidQuantity = paidRemaining;
-    unbatchedRemaining = round3(unbatchedRemaining - unbatchedPaidQuantity);
   }
 
   let freeRemaining = round3(requested - paid);
@@ -300,7 +332,7 @@ const allocateBatchStock = async ({
     if (freeRemaining <= 0) break;
     const batchId = Number(batch.id);
     const availableAfterPaid = round3(
-      Number(batch.availableQuantity || 0) - Number(paidByBatch.get(batchId) || 0)
+      availableInScope(batch) - Number(paidByBatch.get(batchId) || 0)
     );
     const freeQuantity = round3(Math.min(availableAfterPaid, freeRemaining));
     if (freeQuantity > 0) {
@@ -308,15 +340,9 @@ const allocateBatchStock = async ({
       freeRemaining = round3(freeRemaining - freeQuantity);
     }
   }
-  if (freeRemaining > unbatchedRemaining + 0.001) {
-    throw allocationError(
-      allowUnbatchedStock
-        ? `Insufficient product stock for product ${productId}`
-        : `Insufficient batch stock for product ${productId}`
-    );
+  if (freeRemaining > 0.001) {
+    throw allocationError(`Insufficient available batch stock for product ${productId}`);
   }
-  const unbatchedFreeQuantity = freeRemaining;
-  unbatchedRemaining = round3(unbatchedRemaining - unbatchedFreeQuantity);
 
   const allocations = [];
   for (const batch of candidates) {
@@ -326,26 +352,18 @@ const allocateBatchStock = async ({
     const quantity = round3(paidQuantity + freeQuantity);
     if (quantity <= 0) continue;
 
-    const available = Number(batch.availableQuantity || 0);
+    const available = availableInScope(batch);
     if (available < quantity) {
       throw allocationError(`Insufficient stock in batch ${batch.batchNumber}`);
     }
     const nextAvailable = round3(available - quantity);
-    await batch.update(
-      { availableQuantity: nextAvailable, quantity: nextAvailable },
-      { transaction }
-    );
+    if (!warehouseStockOnly) {
+      await batch.update(
+        { availableQuantity: nextAvailable, quantity: nextAvailable },
+        { transaction }
+      );
+    }
     allocations.push({ batch, quantity, paidQuantity, freeQuantity });
-  }
-
-  const unbatchedQuantity = round3(unbatchedPaidQuantity + unbatchedFreeQuantity);
-  if (unbatchedQuantity > 0) {
-    allocations.push({
-      batch: null,
-      quantity: unbatchedQuantity,
-      paidQuantity: unbatchedPaidQuantity,
-      freeQuantity: unbatchedFreeQuantity,
-    });
   }
 
   return allocations;

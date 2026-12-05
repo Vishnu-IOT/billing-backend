@@ -17,6 +17,10 @@ const StockTransferItem = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: false,
     },
+    productBatchId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+    },
     quantitySent: {
       type: DataTypes.DECIMAL(15, 3),
       allowNull: false,
