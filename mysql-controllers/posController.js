@@ -434,12 +434,21 @@ const holdCart = async (req, res) => {
 };
 
 // Get all active held carts
+function holdBillAccessWhere(user, id) {
+  const where = {
+    companyId: user.companyId,
+  };
+  if (id !== undefined) where.id = id;
+  if (!['Owner', 'Admin'].includes(user.role)) where.userId = user.id;
+  return where;
+}
+
 const getHoldCarts = async (req, res) => {
   try {
     const records = await HoldBill.findAll({
       where: {
+        ...holdBillAccessWhere(req.loyaltyUser),
         status: 'HELD',
-        companyId: req.loyaltyUser.companyId,
       },
       order: [['createdAt', 'DESC']],
     });
@@ -469,8 +478,7 @@ const resumeHoldCart = async (req, res) => {
     const { id } = req.params;
     const record = await HoldBill.findOne({
       where: {
-        id,
-        companyId: req.loyaltyUser.companyId,
+        ...holdBillAccessWhere(req.loyaltyUser, id),
       },
     });
 
@@ -504,8 +512,7 @@ const cancelHoldCart = async (req, res) => {
     const { id } = req.params;
     const record = await HoldBill.findOne({
       where: {
-        id,
-        companyId: req.loyaltyUser.companyId,
+        ...holdBillAccessWhere(req.loyaltyUser, id),
       },
     });
 
